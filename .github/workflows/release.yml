@@ -132,6 +132,10 @@ jobs:
           "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
           "$vcpkgRoot\installed\x64-windows\bin" >> $env:GITHUB_PATH
 
+      - name: Install glass-ui dependencies
+        working-directory: glass-ui
+        run: npm ci
+
       - name: Install deploy dependencies
         working-directory: deploy
         run: npm ci
