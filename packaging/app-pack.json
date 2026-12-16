@@ -8,18 +8,17 @@
     "runFullTrust",
     "unvirtualizedResources"
   ],
-  "versionSource": "../src-tauri/tauri.conf.json",
+  "versionSource": "../Cargo.toml",
   "defaultDir": "%LOCALAPPDATA%\\Programs\\Era",
   "registryKey": "Software\\Moonshift\\Era",
   "launchExe": "era.exe",
   "startMenuName": "Era",
   "autostartName": "Era",
-  "processes": ["era.exe", "glass-broker.exe"],
-  "iconPath": "../src-tauri/icons/128x128.png",
+  "processes": ["era.exe"],
+  "iconPath": "../icons/128x128.png",
   "certPath": "dist/Era.cer",
   "msixPath": "dist/Era.Identity.msix",
   "payload": [
-    { "path": "../src-tauri/target/release/era.exe", "name": "era.exe" },
-    { "path": "../src-tauri/target/release/glass-broker.exe", "name": "glass-broker.exe" }
+    { "path": "../target/release/era.exe", "name": "era.exe" }
   ]
 }

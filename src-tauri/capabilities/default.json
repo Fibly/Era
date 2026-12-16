@@ -1,7 +1,0 @@
-{
-  "$schema": "../gen/schemas/desktop-schema.json",
-  "identifier": "default",
-  "description": "Default permissions for Era's player and controls windows",
-  "windows": ["main", "controls", "settings", "subtitles", "quickmenu", "notifications", "preview"],
-  "permissions": ["core:default", "dialog:allow-open", "core:window:allow-close", "core:window:allow-start-dragging"]
-}

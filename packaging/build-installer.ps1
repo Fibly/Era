@@ -21,8 +21,8 @@
     Creates the GitHub release (needs gh; implies -Sign -Manifest).
 
 .EXAMPLE
-    npm run installer
-    npm run installer -- -Sign -Manifest
+    powershell -File packaging\build-installer.ps1
+    powershell -File packaging\build-installer.ps1 -Sign -Manifest
 #>
 param(
     [switch]$Sign,
@@ -42,7 +42,9 @@ if (-not (Test-Path (Join-Path $deployDir "package.json"))) {
 }
 
 $cfg = Get-Content $config -Raw | ConvertFrom-Json
-$version = "$((Get-Content (Join-Path $PSScriptRoot $cfg.versionSource) -Raw | ConvertFrom-Json).version)"
+$cargoToml = Get-Content (Join-Path $root "Cargo.toml") -Raw
+if ($cargoToml -notmatch '(?m)^\s*version\s*=\s*"([^"]+)"') { throw "Could not read the Era version from Cargo.toml." }
+$version = $Matches[1]
 $outDir = Join-Path $PSScriptRoot "dist"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $setupExe = Join-Path $outDir "$($cfg.appName)_$version`_x64-setup.exe"
@@ -50,7 +52,7 @@ $setupExe = Join-Path $outDir "$($cfg.appName)_$version`_x64-setup.exe"
 Write-Host "==> 1/5 Building Era $version" -ForegroundColor Cyan
 Push-Location $root
 try {
-    cmd /c "npm run tauri build -- --no-bundle"
+    cargo build --release
     if ($LASTEXITCODE -ne 0) { throw "Era build failed" }
 } finally { Pop-Location }
 
@@ -109,12 +111,17 @@ if ($Manifest) {
     $sigPath = "$setupExe.sig"
     if (Test-Path -LiteralPath $sigPath) { Remove-Item -LiteralPath $sigPath -Force }
     $keyFile = Join-Path $PSScriptRoot "keys\$($cfg.appName)-update.key"
-    Push-Location $root
+    # Era is a plain cargo project with no npm workspace, so run the tauri
+    # signer (it writes the minisign signature the updater verifies) from
+    # deploy's node_modules, which step 4 already required.
+    $tauri = Join-Path $deployDir "node_modules\.bin\tauri.cmd"
+    if (-not (Test-Path -LiteralPath $tauri)) { throw "tauri CLI not found at $tauri (run npm ci in $deployDir first)." }
+    Push-Location $deployDir
     try {
         if ($env:TAURI_SIGNING_PRIVATE_KEY) {
-            npx --no-install tauri signer sign $setupExe
+            & $tauri signer sign $setupExe
         } elseif (Test-Path -LiteralPath $keyFile) {
-            npx --no-install tauri signer sign --private-key-path $keyFile $setupExe
+            & $tauri signer sign --private-key-path $keyFile $setupExe
         } else {
             throw "No updater signing key. Set TAURI_SIGNING_PRIVATE_KEY or run deploy\scripts\setup-signing.ps1."
         }

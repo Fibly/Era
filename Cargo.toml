@@ -1,0 +1,47 @@
+[package]
+name = "era"
+version = "0.2.0"
+description = "Era â€” a glass media player"
+authors = ["Moonshift"]
+edition = "2024"
+
+[[bin]]
+name = "era"
+path = "src/main.rs"
+
+[dependencies]
+rust-glass = "0.4"
+media_playback_engine = { path = "../Video Rendering Pipeline", features = ["ffmpeg", "audio"] }
+ffmpeg-next = "9.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.15"
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+minisign-verify = "0.3"
+base64 = "0.22"
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Dwm",
+  "Win32_Media_Audio",
+  "Win32_Media_Audio_Endpoints",
+  "Win32_System_Com",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+  "Win32_Security",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
+

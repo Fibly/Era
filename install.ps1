@@ -1,5 +1,5 @@
 param(
-    [switch]$SkipRust
+    [switch]$SkipBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,46 +23,51 @@ Write-Host "Era dependency setup"
 Write-Host "--------------------"
 
 Write-Step "Checking the toolchain"
-foreach ($tool in @("node", "npm", "cargo")) {
-    if (-not (Test-Command $tool)) {
-        Write-Fail "$tool is not installed or not on PATH."
-    }
+if (-not (Test-Command "cargo")) {
+    Write-Fail "cargo is not installed or not on PATH. Install Rust from https://rustup.rs."
 }
-Write-Host "   node $(& node --version) / npm $(& npm --version)"
 Write-Host "   $(& cargo --version)"
 
 Write-Step "Checking sibling dependencies"
-foreach ($sibling in @("liquid-glass", "glass-ui", "Video Rendering Pipeline")) {
+foreach ($sibling in @("Video Rendering Pipeline")) {
     $path = Join-Path (Split-Path $Root -Parent) $sibling
     if (-not (Test-Path -LiteralPath $path)) {
-        Write-Fail "The sibling dependency '$sibling' is missing at $path."
+        Write-Fail "The sibling dependency '$sibling' is missing at $path (Era depends on it as a path crate)."
     }
     Write-Host "   $path"
 }
 
-Write-Step "Installing frontend dependencies"
-Push-Location $Root
-try {
-    & npm install
-    if ($LASTEXITCODE -ne 0) {
-        Write-Fail "npm install failed."
-    }
+Write-Step "Checking FFmpeg (vcpkg) and LLVM (bindgen)"
+$vcpkgRoot = $env:VCPKG_ROOT
+if (-not $vcpkgRoot) {
+    $candidate = Join-Path $env:USERPROFILE "vcpkg"
+    if (Test-Path -LiteralPath $candidate) { $vcpkgRoot = $candidate }
 }
-finally {
-    Pop-Location
+if (-not $vcpkgRoot -or -not (Test-Path -LiteralPath $vcpkgRoot)) {
+    Write-Fail "vcpkg was not found. Install it (https://vcpkg.io) and set VCPKG_ROOT."
 }
+$pkgConfig = Join-Path $vcpkgRoot "installed\x64-windows\lib\pkgconfig"
+if (-not (Test-Path -LiteralPath (Join-Path $pkgConfig "libavformat.pc"))) {
+    Write-Fail "FFmpeg is not installed in vcpkg. Run: & `"$vcpkgRoot\vcpkg.exe`" install ffmpeg:x64-windows"
+}
+Write-Host "   vcpkg: $vcpkgRoot"
+# ffmpeg-sys-next builds through bindgen, which needs libclang.
+$libclang = "C:\Program Files\LLVM\bin\libclang.dll"
+if (-not (Test-Path -LiteralPath $libclang) -and -not $env:LIBCLANG_PATH) {
+    Write-Fail "libclang was not found. Install LLVM (winget install LLVM.LLVM) or set LIBCLANG_PATH."
+}
+Write-Host "   libclang: $(if (Test-Path -LiteralPath $libclang) { $libclang } else { $env:LIBCLANG_PATH })"
 
-if (-not $SkipRust) {
-    Write-Step "Checking the Era backend and building the glass broker"
+if (-not $SkipBuild) {
+    Write-Step "Checking the Era build"
+    $env:VCPKG_ROOT = $vcpkgRoot
+    $env:PKG_CONFIG_PATH = "$pkgConfig;$($vcpkgRoot)\installed\x64-windows\debug\lib\pkgconfig"
+    if (-not $env:LIBCLANG_PATH) { $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin" }
     Push-Location $Root
     try {
-        & cargo check --manifest-path (Join-Path $Root "src-tauri\Cargo.toml") --lib
+        & cargo check
         if ($LASTEXITCODE -ne 0) {
-            Write-Fail "cargo check failed. Check the FFmpeg and libclang prerequisites in the Video Rendering Pipeline README."
-        }
-        & cargo build --manifest-path (Join-Path $Root "src-tauri\Cargo.toml") --bin glass-broker
-        if ($LASTEXITCODE -ne 0) {
-            Write-Fail "cargo build failed. Check the FFmpeg and libclang prerequisites in the Video Rendering Pipeline README."
+            Write-Fail "cargo check failed. Check the FFmpeg and libclang prerequisites in the README."
         }
     }
     finally {
@@ -71,4 +76,5 @@ if (-not $SkipRust) {
 }
 
 Write-Host ""
-Write-Host "Setup complete. Start Era with: npm run tauri dev" -ForegroundColor Green
+Write-Host "Setup complete. Run Era with: cargo run --release" -ForegroundColor Green
+Write-Host "Build the installer with:     powershell -File packaging\build-installer.ps1 -Sign -Manifest" -ForegroundColor Green

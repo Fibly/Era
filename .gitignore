@@ -1,9 +1,4 @@
-/node_modules
-/dist
-/src-tauri/target
-/src-tauri/gen/schemas
-
-# Installer build outputs and signing materials
+/target
 /packaging/dist
 /packaging/keys
 /packaging/.app-pack.resolved.json
