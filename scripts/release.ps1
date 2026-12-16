@@ -18,8 +18,25 @@ $root = Split-Path -Parent $PSScriptRoot
 # Not named "Git": a function with that name would shadow the git
 # executable and recurse into itself (call depth overflow).
 function Invoke-Git([string[]]$Arguments) {
-    $out = & git @Arguments 2>&1
-    if ($LASTEXITCODE -ne 0) { throw ($out | Out-String) }
+    # Windows PowerShell 5.1 turns ANY native stderr line into a terminating
+    # error while $ErrorActionPreference is "Stop" — even harmless git CRLF
+    # notices, and even when stderr is redirected to a file. Relax the
+    # preference just for the call, keep stderr out of stdout via a file, and
+    # decide from the exit code alone.
+    $errFile = Join-Path ([IO.Path]::GetTempPath()) ("git-" + [IO.Path]::GetRandomFileName() + ".err")
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = & git @Arguments 2>$errFile
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($LASTEXITCODE -ne 0) {
+        $err = (Get-Content $errFile -Raw | Out-String).Trim()
+        if (-not $err) { $err = "git $($Arguments -join ' ') failed (exit $LASTEXITCODE)." }
+        throw $err
+    }
+    Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
     return (($out | Out-String).Trim())
 }
 
