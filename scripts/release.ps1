@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Era's release helper: verifies version tags and cuts releases.
 
@@ -15,7 +15,9 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 
-function Git([string[]]$Arguments) {
+# Not named "Git": a function with that name would shadow the git
+# executable and recurse into itself (call depth overflow).
+function Invoke-Git([string[]]$Arguments) {
     $out = & git @Arguments 2>&1
     if ($LASTEXITCODE -ne 0) { throw ($out | Out-String) }
     return (($out | Out-String).Trim())
@@ -57,13 +59,13 @@ if ($VerifyTag) {
     exit 0
 }
 
-if ((Git @("status", "--porcelain", "--untracked-files=normal"))) {
+if ((Invoke-Git @("status", "--porcelain", "--untracked-files=normal"))) {
     throw "Working tree is not clean. Commit or stash all changes before releasing."
 }
-$branch = Git @("branch", "--show-current")
+$branch = Invoke-Git @("branch", "--show-current")
 if (-not $branch) { throw "Release from a branch, not a detached HEAD." }
-$remote = Git @("config", "--get", "branch.$branch.remote")
-$remoteBranch = Git @("config", "--get", "branch.$branch.merge")
+$remote = Invoke-Git @("config", "--get", "branch.$branch.remote")
+$remoteBranch = Invoke-Git @("config", "--get", "branch.$branch.merge")
 if (-not $remote -or $remote -eq "." -or -not $remoteBranch.StartsWith("refs/heads/")) {
     throw "The current branch must track a remote branch."
 }
@@ -86,18 +88,18 @@ if (([regex]::Matches($lock, $lockPattern)).Count -ne 1) { throw "Could not find
 $lock = [regex]::Replace($lock, $lockPattern, ('$1' + $next + '$3'), 1)
 [IO.File]::WriteAllText($lockPath, $lock, [Text.UTF8Encoding]::new($false))
 
-if (Git @("tag", "--list", $tag)) { throw "Tag $tag already exists locally." }
-$refs = (Git @("ls-remote", "--refs", $remote, $remoteBranch, "refs/tags/$tag")) -split "`n" | Where-Object { $_ }
+if (Invoke-Git @("tag", "--list", $tag)) { throw "Tag $tag already exists locally." }
+$refs = (Invoke-Git @("ls-remote", "--refs", $remote, $remoteBranch, "refs/tags/$tag")) -split "`n" | Where-Object { $_ }
 $remoteHead = ($refs | Where-Object { $_.EndsWith("`t$remoteBranch") }) -replace "`t.*$", ""
-if ($remoteHead -ne (Git @("rev-parse", "HEAD"))) {
+if ($remoteHead -ne (Invoke-Git @("rev-parse", "HEAD"))) {
     throw "The remote branch does not match HEAD. Synchronize and push your branch before releasing."
 }
 if ($refs | Where-Object { $_.EndsWith("`trefs/tags/$tag") }) { throw "Tag $tag already exists on $remote." }
 
 Write-Host "Bumping $version to $next."
-Git @("add", "--", "Cargo.toml", "Cargo.lock")
-Git @("commit", "-m", "chore: release $tag")
-Git @("tag", "-a", $tag, "-m", "Release $tag")
+Invoke-Git @("add", "--", "Cargo.toml", "Cargo.lock")
+Invoke-Git @("commit", "-m", "chore: release $tag")
+Invoke-Git @("tag", "-a", $tag, "-m", "Release $tag")
 Write-Host "Pushing $branch and $tag to $remote atomically."
-Git @("push", "--atomic", $remote, "HEAD:$remoteBranch", "refs/tags/${tag}:refs/tags/$tag")
+Invoke-Git @("push", "--atomic", $remote, "HEAD:$remoteBranch", "refs/tags/${tag}:refs/tags/$tag")
 Write-Host "Release $tag pushed. Check the Release workflow in GitHub Actions."
