@@ -5,7 +5,7 @@
 use crate::player;
 use crate::settings::GlassSettings;
 use crate::state::{MediaKind, PlayerTime, Shared, ToastIcon};
-use crate::ui::{pill, quick_menu, seek_preview, settings_window, subtitles, title_bar, toasts, video_layer, visualizer};
+use crate::ui::{empty_state, pill, quick_menu, seek_preview, settings_window, subtitles, title_bar, toasts, video_layer, visualizer};
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
 use rust_glass::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -114,20 +114,31 @@ impl EraApp {
     fn draw_backdrop(&mut self, ctx: &mut Context, video_area: Rect) -> Rect {
         let fit;
         {
+            let empty = self.kind != MediaKind::Audio
+                && self.title.is_empty()
+                && !self.video.has_picture();
+            let backdrop = if empty && !ctx.theme.dark {
+                Color::hex(0xF3F3F3)
+            } else {
+                Color::BLACK
+            };
             let mut painter = ctx.background();
-            painter.fill(video_area.expand(64.0), 0.0, Color::BLACK);
-            fit = self.video.draw(&mut painter, video_area);
+            painter.fill(video_area.expand(64.0), 0.0, backdrop);
+            fit = if self.kind == MediaKind::Audio {
+                Rect::NOTHING
+            } else {
+                self.video.draw(&mut painter, video_area)
+            };
         };
+        if self.kind == MediaKind::Audio {
+            visualizer::draw(ctx, video_area, &self.levels);
+            return fit;
+        }
         if self.video.has_picture() {
             return fit;
         }
-        if self.kind == MediaKind::Audio {
-            visualizer::draw(ctx, video_area, &self.levels);
-        } else if self.title.is_empty() {
-            let layer = ctx.layer(Id::new("hint"), Order::Content);
-            let mut ui = Ui::new(ctx, layer, Id::new("hint.ui"), video_area);
-            ui.align = Align::Center;
-            ui.label("Open a video, song, or image to begin");
+        if self.title.is_empty() {
+            empty_state::draw(ctx, video_area, &self.shared);
         }
         fit
     }
@@ -202,6 +213,9 @@ impl App for EraApp {
 
         // Snapshot the shared state this frame draws from.
         self.kind = self.shared.current_kind();
+        if self.kind == MediaKind::Audio {
+            self.video.clear(ctx);
+        }
         self.playing = self.shared.playing.load(Ordering::Acquire);
         self.time = self.shared.time.lock().map(|time| *time).unwrap_or_default();
         let source = self.shared.current_source();

@@ -77,6 +77,7 @@ pub fn settings_menu(ctx: &mut Context, shared: &Arc<Shared>, anchor: Rect, open
                 player::set_autoplay(shared, autoplay);
             }
 
+            ui.separator();
             // Playback speed sits directly above the primary action.
             ui.caption("Playback speed");
             let speed = settings.playback_speed;

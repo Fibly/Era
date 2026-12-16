@@ -6,6 +6,7 @@
 
 use crate::player;
 use crate::state::Shared;
+use crate::ui::brand;
 use rust_glass::paint::Painter;
 use rust_glass::prelude::*;
 use std::sync::Arc;
@@ -50,12 +51,30 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
     };
     let glyph = ui.surface.text_color().fade(if active { 0.9 } else { 0.4 });
 
-    // Centered title, dimmed like Windows when the window is inactive.
+    // Centered title with the app icon beside it, dimmed like Windows when
+    // the window is inactive.
     let title = if title.is_empty() { "Era".to_string() } else { format!("Era — {}", title) };
     let st = TextStyle::new(12.0).weight(Weight::Semibold);
     let layout = ui.layout_text(&title, &st);
-    let color = ui.surface.text_color().fade(if active { 0.9 } else { 0.4 });
-    ui.painter().text_centered(full, &layout, color, 1.0);
+    let fade = if active { 0.9 } else { 0.4 };
+    let color = ui.surface.text_color().fade(fade);
+    let logo = brand::logo(ui.ctx);
+    let logo_h = 12.0;
+    let logo_w = logo_h * brand::aspect();
+    let gap = 6.0;
+    let start_x = full.center().x - (logo_w + gap + layout.size.x) * 0.5;
+    let logo_rect = Rect::from_min_size(
+        vec2(start_x, full.center().y - logo_h * 0.5),
+        vec2(logo_w, logo_h),
+    );
+    let logo_color = brand::mark_color(dark).fade(fade);
+    let mut p = ui.painter();
+    p.image(logo_rect, 0.0, logo, rect(0.0, 0.0, 1.0, 1.0), logo_color);
+    p.text(
+        vec2(start_x + logo_w + gap, full.center().y - layout.size.y * 0.5),
+        &layout,
+        color,
+    );
 
     let close = Rect::from_min_size(
         vec2(full.max.x - CAPTION_WIDTH, full.min.y),

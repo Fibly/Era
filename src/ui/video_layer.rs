@@ -43,6 +43,13 @@ impl VideoLayer {
         }
     }
 
+    /// Drops the uploaded picture without waiting for a new frame.
+    pub fn clear(&mut self, ctx: &mut Context) {
+        if let Some(old) = self.image.take() {
+            ctx.remove_image(old);
+        }
+    }
+
     pub fn has_picture(&self) -> bool {
         self.image.is_some()
     }

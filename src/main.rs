@@ -1,4 +1,5 @@
 //! Era — a glass media player rendered with rust-glass.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod audio_meter;
@@ -121,6 +122,7 @@ fn main() {
         title: "Era".into(),
         size: (1180.0, 760.0),
         min_size: (760.0, 520.0),
+        icon: ui::brand::window_icon(),
         ..Default::default()
     };
     if let Err(error) = rust_glass::run(options, app::EraApp::new(shared.clone())) {

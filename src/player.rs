@@ -143,6 +143,12 @@ pub fn open_source(shared: &Shared, source: &str) -> Result<(), String> {
     if let Ok(mut current) = shared.kind.lock() {
         *current = kind;
     }
+    if kind == MediaKind::Audio {
+        // The audio path produces no picture, so drop the previous video
+        // frame now or it stays on screen instead of the visualizer.
+        let _ = shared.slot.take();
+        shared.video.clear(&|| shared.wake());
+    }
     shared.wake();
     // Arm the probe announcement: re-opening the same file must announce
     // again even though `probed_source` still names it from the last time.
@@ -877,6 +883,10 @@ fn publish_kind(shared: &Shared, kind: MediaKind) {
         })
         .unwrap_or(false);
     if changed {
+        if kind == MediaKind::Audio {
+            let _ = shared.slot.take();
+            shared.video.clear(&|| shared.wake());
+        }
         shared.wake();
     }
 }
@@ -1025,7 +1035,7 @@ fn spawn_time_pump(shared: Arc<Shared>) {
                     last_position = time.position;
                     if shared.demux_eof.load(Ordering::Acquire)
                         && (still_ticks >= 3
-                            || (time.duration > 0.0 && time.position >= time.duration - 0.4))
+                            || (time.duration > 0.0 && time.position >= time.duration))
                         && runtime.playback_state() != PlaybackState::Paused
                     {
                         shared.demux_eof.store(false, Ordering::Release);

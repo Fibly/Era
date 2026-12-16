@@ -174,7 +174,15 @@ pub fn window_frame_fit(shared: &Shared, width: f64, height: f64) {
         let chrome_h = (window.bottom - window.top) - (client.bottom - client.top);
         let window_width = new_width.round() as i32 + chrome_w;
         let window_height = new_height.round() as i32 + chrome_h;
-        let _ = SetWindowPos(hwnd, None, 0, 0, window_width.max(1), window_height.max(1), SWP_NOACTIVATE | SWP_NOZORDER);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            window.left,
+            window.top,
+            window_width.max(1),
+            window_height.max(1),
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
     }
 }
 

@@ -1046,6 +1046,7 @@ version = "0.2.2"
 dependencies = [
  "base64",
  "ffmpeg-next",
+ "image",
  "media_playback_engine",
  "minisign-verify",
  "rfd",
@@ -1054,6 +1055,7 @@ dependencies = [
  "serde_json",
  "ureq",
  "windows 0.58.0",
+ "zeno",
 ]
 
 [[package]]
