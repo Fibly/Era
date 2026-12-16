@@ -7,7 +7,9 @@
     powershell -File scripts\release.ps1 patch
 #>
 param(
+    # Not positional: `release.ps1 patch` must bump, never verify.
     [string]$VerifyTag,
+    [Parameter(Position = 0)]
     [ValidateSet("patch", "minor", "major")]
     [string]$Increment = "patch"
 )
@@ -18,25 +20,25 @@ $root = Split-Path -Parent $PSScriptRoot
 # Not named "Git": a function with that name would shadow the git
 # executable and recurse into itself (call depth overflow).
 function Invoke-Git([string[]]$Arguments) {
-    # Windows PowerShell 5.1 turns ANY native stderr line into a terminating
-    # error while $ErrorActionPreference is "Stop" — even harmless git CRLF
-    # notices, and even when stderr is redirected to a file. Relax the
-    # preference just for the call, keep stderr out of stdout via a file, and
-    # decide from the exit code alone.
-    $errFile = Join-Path ([IO.Path]::GetTempPath()) ("git-" + [IO.Path]::GetRandomFileName() + ".err")
+    # Windows PowerShell 5.1 turns every native stderr line into an error
+    # record that TERMINATES under $ErrorActionPreference = "Stop" — even
+    # harmless git warnings (CRLF notices). Relax the preference for the
+    # call, flatten the merged stream back into plain lines so stdout parsing
+    # stays clean, and let only the exit code decide failure.
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $out = & git @Arguments 2>$errFile
+        $out = (& git @Arguments 2>&1 | ForEach-Object {
+            if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { $_ }
+        })
     } finally {
         $ErrorActionPreference = $prevEap
     }
     if ($LASTEXITCODE -ne 0) {
-        $err = (Get-Content $errFile -Raw | Out-String).Trim()
+        $err = ($out | Where-Object { $_ } | Out-String).Trim()
         if (-not $err) { $err = "git $($Arguments -join ' ') failed (exit $LASTEXITCODE)." }
         throw $err
     }
-    Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
     return (($out | Out-String).Trim())
 }
 
@@ -95,15 +97,21 @@ $cargoPath = Join-Path $root "Cargo.toml"
 $cargo = Get-Content $cargoPath -Raw
 $pattern = '(?m)^(\[package\]\s*\r?\nname = "era"\s*\r?\nversion = ")([^"]+)(")'
 if (([regex]::Matches($cargo, $pattern)).Count -ne 1) { throw "Could not find exactly one version in Cargo.toml." }
-$cargo = [regex]::Replace($cargo, $pattern, ('$1' + $next + '$3'), 1)
+# ${1}/${3} braces are required: '$1' + a digit would form '$10' et al, which
+# .NET treats as a reference to a nonexistent group and substitutes LITERALLY
+# (the 0.2.0 bump once rewrote the file starting with '$10.2.1"').
+$cargo = [regex]::Replace($cargo, $pattern, ('${1}' + $next + '${3}'))
 [IO.File]::WriteAllText($cargoPath, $cargo, [Text.UTF8Encoding]::new($false))
+if ((ReadVersion) -ne $next) { throw "The Cargo.toml bump did not produce version $next; refusing to release." }
 
 $lockPath = Join-Path $root "Cargo.lock"
 $lock = Get-Content $lockPath -Raw
 $lockPattern = '(?m)^(\[\[package\]\]\s*\r?\nname = "era"\s*\r?\nversion = ")([^"]+)(")'
 if (([regex]::Matches($lock, $lockPattern)).Count -ne 1) { throw "Could not find exactly one version in Cargo.lock." }
-$lock = [regex]::Replace($lock, $lockPattern, ('$1' + $next + '$3'), 1)
+$lock = [regex]::Replace($lock, $lockPattern, ('${1}' + $next + '${3}'))
 [IO.File]::WriteAllText($lockPath, $lock, [Text.UTF8Encoding]::new($false))
+$lockVersion = [regex]::Match([IO.File]::ReadAllText($lockPath), $lockPattern)
+if (-not $lockVersion.Success -or $lockVersion.Groups[2].Value -ne $next) { throw "The Cargo.lock bump did not produce version $next; refusing to release." }
 
 if (Invoke-Git @("tag", "--list", $tag)) { throw "Tag $tag already exists locally." }
 $refs = (Invoke-Git @("ls-remote", "--refs", $remote, $remoteBranch, "refs/tags/$tag")) -split "`n" | Where-Object { $_ }

@@ -1,5 +1,7 @@
-$10.2.1"
-description = "Era Ã¢â‚¬â€ a glass media player"
+[package]
+name = "era"
+version = "0.2.1"
+description = "Era â€” a glass media player"
 authors = ["Moonshift"]
 edition = "2024"
 
