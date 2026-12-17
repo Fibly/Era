@@ -6,7 +6,7 @@ use crate::player;
 use crate::state::{MediaKind, Shared};
 use crate::ui::{format_time, ghost_button};
 use rust_glass::prelude::*;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 pub const HEIGHT: f32 = 52.0;
 pub const BOTTOM: f32 = 24.0;
@@ -25,6 +25,7 @@ pub struct PillState {
     pub gear_rect: Rect,
     pub lang_rect: Rect,
     pub scrub: Option<f32>,
+    pub pending_seek: Option<PendingSeek>,
     pub muted: bool,
     pub volume_hover: bool,
     pub volume_active: bool,
@@ -33,10 +34,27 @@ pub struct PillState {
     pub preview_active: bool,
 }
 
+/// A seek started on slider release; keeps the timeline at the requested target
+/// until the background seek reports back.
+pub struct PendingSeek {
+    pub target: f32,
+    done: Arc<AtomicBool>,
+}
+
 impl PillState {
     /// True while the pill contains the pointer or was recently moved over.
     pub fn wants_visibility(&self, pointer_inside: bool, pointer_over: bool, quick_open: bool, recent_move: bool, scrubbing: bool) -> bool {
         pointer_inside && (recent_move || pointer_over || quick_open || scrubbing)
+    }
+
+    pub fn timeline_active(&self) -> bool {
+        self.scrub.is_some() || self.pending_seek.is_some()
+    }
+
+    fn displayed_time(&self, position: f64) -> f32 {
+        self.scrub
+            .or_else(|| self.pending_seek.as_ref().map(|seek| seek.target))
+            .unwrap_or(position as f32)
     }
 }
 
@@ -159,6 +177,19 @@ fn media_controls(
     duration: f64,
     title: &str,
 ) {
+    let position = if state.pending_seek.is_some() {
+        shared.time.lock().map(|time| time.position).unwrap_or(position)
+    } else {
+        position
+    };
+    let seek_finished = state
+        .pending_seek
+        .as_ref()
+        .is_some_and(|pending| pending.done.load(Ordering::Acquire));
+    if seek_finished {
+        state.pending_seek = None;
+    }
+    let shown_position = state.displayed_time(position);
     let has_source = !title.is_empty();
     let mut slider_response = None;
     let fullscreen = kind == MediaKind::Video;
@@ -186,12 +217,12 @@ fn media_controls(
         // settings and fullscreen — is one measured cluster, so the timeline
         // spans exactly the rest and nothing overflows the padding, even
         // while the volume slider expands.
-        draw_timestamp(ui, state.scrub.unwrap_or(position as f32) as f64);
+        draw_timestamp(ui, f64::from(shown_position));
         let cluster = trailing_width(ui, "pill.media-cluster");
         let slider_width = (ui.available_width() - GAP - GAP - cluster).max(40.0);
 
         ui.add_enabled(has_source && duration > 0.0, |ui| {
-            let mut value = state.scrub.unwrap_or(position as f32);
+            let mut value = shown_position;
             let response = ui.add(
                 Slider::new(&mut value, 0.0..=(duration.max(0.1) as f32))
                     .width(slider_width)
@@ -202,9 +233,20 @@ fn media_controls(
                 state.scrub = Some(value);
             }
             if response.released && let Some(target) = state.scrub.take() {
+                let done = Arc::new(AtomicBool::new(false));
+                state.pending_seek = Some(PendingSeek {
+                    target,
+                    done: done.clone(),
+                });
                 let worker = shared.clone();
                 std::thread::spawn(move || {
-                    let _ = player::seek_media(&worker, target as f64);
+                    if player::seek_media(&worker, f64::from(target)).is_ok()
+                        && let Ok(mut time) = worker.time.lock()
+                    {
+                        time.position = f64::from(target);
+                    }
+                    done.store(true, Ordering::Release);
+                    worker.wake();
                 });
             }
             state.timeline_focused = response.focused;
@@ -249,6 +291,7 @@ fn media_controls(
             let response = ui.interact(id, rect, Sense::Drag);
             let mut value = if muted { 0.0 } else { volume };
             let was = value;
+            let was_active = state.volume_active;
             if response.held && let Some(pointer) = response.pointer {
                 state.volume_active = true;
                 value = ((pointer.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
@@ -263,6 +306,9 @@ fn media_controls(
                 state.muted = value <= 0.001;
                 let _ = player::set_muted(shared, state.muted);
                 apply_volume(shared, state, value);
+            } else if response.released && was_active {
+                shared.settings.update(|settings| settings.volume = value);
+                shared.bump_settings();
             }
             state.volume_hover = volume_button.hovered || response.hovered;
 

@@ -9,9 +9,8 @@ use zeno::{Fill, Mask, Transform};
 const SVG: &str = include_str!("../../icons/Era.svg");
 const PNG: &[u8] = include_bytes!("../../icons/Era.png");
 const LOGO_HEIGHT: u32 = 384;
-/// The original mark is #232323; dark mode uses its inverse.
+/// The SVG mark is white for Windows icons; light mode uses Era's dark mark.
 const MARK: u32 = 0x232323;
-const MARK_INVERTED: u32 = 0xFFFFFF - MARK;
 
 struct Texture {
     width: u32,
@@ -34,7 +33,7 @@ pub fn aspect() -> f32 {
 /// inverted in dark mode.
 pub fn mark_color(dark: bool) -> Color {
     if dark {
-        Color::hex(MARK_INVERTED)
+        Color::WHITE
     } else {
         Color::hex(MARK)
     }

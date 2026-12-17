@@ -261,7 +261,7 @@ impl App for EraApp {
             over_pill,
             quick_open,
             recent,
-            self.pill.scrub.is_some(),
+            self.pill.timeline_active(),
         );
         self.controls_visible = visible;
         pill::draw(
@@ -277,21 +277,18 @@ impl App for EraApp {
             visible,
         );
 
-        if ctx.popup_open(crate::ui::quick_settings_id()) {
-            // Anchor just above the pill so the popup never covers it.
-            let mut anchor = self.pill.gear_rect;
-            let clear = self.pill.rect.min.y - 8.0;
-            anchor.min.y = clear.min(anchor.min.y);
-            anchor.max.y = clear.min(anchor.max.y);
-            quick_menu::settings_menu(ctx, &self.shared, anchor, &mut self.settings_open);
-        }
-        if ctx.popup_open(crate::ui::quick_language_id()) {
-            let mut anchor = self.pill.lang_rect;
-            let clear = self.pill.rect.min.y - 8.0;
-            anchor.min.y = clear.min(anchor.min.y);
-            anchor.max.y = clear.min(anchor.max.y);
-            quick_menu::language_menu(ctx, &self.shared, anchor);
-        }
+        // Always run both popups, even while closed: the popup widget needs
+        // to draw its close animation and reset its state before reopening.
+        let mut settings_anchor = self.pill.gear_rect;
+        let clear = self.pill.rect.min.y - 8.0;
+        settings_anchor.min.y = clear.min(settings_anchor.min.y);
+        settings_anchor.max.y = clear.min(settings_anchor.max.y);
+        quick_menu::settings_menu(ctx, &self.shared, settings_anchor, &mut self.settings_open);
+
+        let mut language_anchor = self.pill.lang_rect;
+        language_anchor.min.y = clear.min(language_anchor.min.y);
+        language_anchor.max.y = clear.min(language_anchor.max.y);
+        quick_menu::language_menu(ctx, &self.shared, language_anchor);
 
         if self.pill.preview_active && let Some(frame) = self.shared.preview.peek() {
             self.preview_ui.draw(ctx, self.pill.slider_rect, frame.seconds, &frame);
