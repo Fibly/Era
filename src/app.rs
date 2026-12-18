@@ -5,22 +5,26 @@
 use crate::player;
 use crate::settings::GlassSettings;
 use crate::state::{MediaKind, PlayerTime, Shared, ToastIcon};
-use crate::ui::{empty_state, pill, quick_menu, seek_preview, settings_window, subtitles, title_bar, toasts, video_layer, visualizer};
+use crate::ui::{empty_state, library_page, pill, quick_menu, seek_preview, settings_window, skip_indicator, subtitles, title_bar, toasts, video_layer, visualizer};
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
 use rust_glass::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 /// How long the controls stay on screen after the pointer stops moving.
 const CONTROLS_IDLE: f64 = 3.0;
+
+/// How often the library page re-reads the store snapshot while it is open.
+const LIBRARY_REFRESH: f64 = 2.0;
 
 pub struct EraApp {
     shared: Arc<Shared>,
     video: video_layer::VideoLayer,
     subtitle_ui: subtitles::SubtitleUi,
     preview_ui: seek_preview::PreviewUi,
+    skip_indicator: skip_indicator::SkipIndicator,
     pill: pill::PillState,
     settings_open: bool,
     settings_pane: usize,
@@ -36,15 +40,24 @@ pub struct EraApp {
     levels: [f32; 24],
     toasts: Vec<toasts::Toast>,
     settings: crate::settings::Settings,
+    library_ui: library_page::LibraryUi,
+    library_view: crate::media_library::LibraryView,
+    library_cards: Vec<crate::media_library::ItemCard>,
+    library_seen: u64,
+    library_snapshot_at: f64,
+    folder_pick:
+        Option<(Option<String>, crate::media_library::EntryKind, mpsc::Receiver<Option<std::path::PathBuf>>)>,
 }
 
 impl EraApp {
     pub fn new(shared: Arc<Shared>) -> Self {
         Self {
+            settings: shared.settings.get(),
             shared,
             video: video_layer::VideoLayer::default(),
             subtitle_ui: subtitles::SubtitleUi::default(),
             preview_ui: seek_preview::PreviewUi::default(),
+            skip_indicator: skip_indicator::SkipIndicator::default(),
             pill: pill::PillState::default(),
             settings_open: false,
             settings_pane: 0,
@@ -59,7 +72,12 @@ impl EraApp {
             cue: None,
             levels: [0.0; 24],
             toasts: Vec::new(),
-            settings: crate::settings::Settings::default(),
+            library_ui: library_page::LibraryUi::default(),
+            library_view: crate::media_library::LibraryView::default(),
+            library_cards: Vec::new(),
+            library_seen: 0,
+            library_snapshot_at: 0.0,
+            folder_pick: None,
         }
     }
 
@@ -92,14 +110,21 @@ impl EraApp {
             let left = ctx.input.key(Key::Left);
             let right = ctx.input.key(Key::Right);
             if left || right {
-                let _ = player::seek_relative(&self.shared, if right { 5_000_000 } else { -5_000_000 }, None);
+                let delta = if right { 1 } else { -1 };
+                if player::seek_relative(&self.shared, delta * 5_000_000, None).is_ok() {
+                    self.skip_indicator.show_seconds(ctx.time, delta * 5);
+                }
             }
         }
         if ctx.input.take_key(Key::Char(',')) {
-            let _ = player::seek_relative(&self.shared, 0, Some(-1));
+            if player::seek_relative(&self.shared, 0, Some(-1)).is_ok() {
+                self.skip_indicator.show_frames(ctx.time, -1);
+            }
         }
         if ctx.input.take_key(Key::Char('.')) {
-            let _ = player::seek_relative(&self.shared, 0, Some(1));
+            if player::seek_relative(&self.shared, 0, Some(1)).is_ok() {
+                self.skip_indicator.show_frames(ctx.time, 1);
+            }
         }
         if ctx.input.take_key(Key::Char('n')) {
             player::advance_playlist(self.shared.clone(), 1);
@@ -117,8 +142,10 @@ impl EraApp {
             let empty = self.kind != MediaKind::Audio
                 && self.title.is_empty()
                 && !self.video.has_picture();
-            let backdrop = if empty && !ctx.theme.dark {
-                Color::hex(0xF3F3F3)
+            // Nothing playing: the backdrop matches the title bar instead of
+            // pure black, so the chrome reads as one surface.
+            let backdrop = if empty {
+                if ctx.theme.dark { Color::hex(0x202020) } else { Color::hex(0xF3F3F3) }
             } else {
                 Color::BLACK
             };
@@ -224,6 +251,44 @@ impl App for EraApp {
         self.cue = self.shared.cue.lock().ok().and_then(|cue| cue.clone());
         self.levels = self.shared.levels.lock().map(|levels| *levels).unwrap_or([0.0; 24]);
         self.sync_settings();
+        self.refresh_library(ctx);
+
+        // The library page replaces the player surface entirely: no media
+        // shortcuts, no controls, no seek previews while browsing.
+        if self.shared.library_open.load(Ordering::Acquire) {
+            let screen = ctx.screen;
+            let fullscreen_layout = crate::window_frame::fullscreen_layout();
+            let title_h = if fullscreen_layout { 0.0 } else { title_bar::HEIGHT };
+            let area = Rect { min: vec2(0.0, title_h), max: vec2(screen.max.x, screen.max.y) };
+            title_bar::draw(ctx, screen, &self.shared, &self.title);
+            self.draw_error_strip(ctx, screen, title_h);
+            toasts::draw(ctx, screen, title_h, &mut self.toasts);
+            let mut actions = Vec::new();
+            library_page::draw(
+                ctx,
+                area,
+                &self.shared,
+                &self.library_view,
+                &self.library_cards,
+                &mut self.library_ui,
+                &mut actions,
+            );
+            self.handle_library_actions(actions);
+            if ctx.input.take_key(Key::Escape) {
+                if self.library_ui.pick_open() {
+                    self.library_ui.close_pick();
+                } else if self.library_ui.add_open() {
+                    self.library_ui.close_add();
+                } else if self.library_ui.rename_open() {
+                    self.library_ui.close_rename();
+                } else {
+                    self.shared.library_open.store(false, Ordering::Release);
+                }
+            }
+            // Thumbnails and progress keep arriving while the page is open.
+            ctx.request_repaint_after(Duration::from_millis(250));
+            return;
+        }
 
         self.handle_media_keys(ctx);
 
@@ -241,6 +306,7 @@ impl App for EraApp {
             video_area,
             fit,
         );
+        self.skip_indicator.draw(ctx, video_area);
         if title_h > 0.0 {
             title_bar::draw(ctx, screen, &self.shared, &self.title);
         }
@@ -315,10 +381,118 @@ impl App for EraApp {
         if self.pill.preview_active {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
+        if self.skip_indicator.active(ctx.time) {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
     }
 }
 
 impl EraApp {
+    /// Re-snapshots the library store when it changed or on a slow timer, so
+    /// "Continue watching" keeps up with progress recorded during playback.
+    fn refresh_library(&mut self, ctx: &mut Context) {
+        let version = self.shared.library.version();
+        if version != self.library_seen || ctx.time - self.library_snapshot_at > LIBRARY_REFRESH {
+            self.library_seen = version;
+            self.library_snapshot_at = ctx.time;
+            self.library_view = self.shared.library.view();
+            self.library_cards = self.shared.library.continue_watching(crate::media_library::CONTINUE_LIMIT);
+        }
+        if let Some((series, kind, receiver)) = &self.folder_pick {
+            match receiver.try_recv() {
+                Ok(Some(path)) => {
+                    let path = path.to_string_lossy().into_owned();
+                    let context = series.clone();
+                    let kind = *kind;
+                    self.folder_pick = None;
+                    // The parent folder usually names the series — unless it
+                    // is a generic bucket like "Shows & movies". A folder
+                    // whose inferred name matches a registered series joins
+                    // that series.
+                    let suggested = crate::media_library::infer_series_name(&path);
+                    let series =
+                        context.or_else(|| self.shared.library.series_id_by_name(&suggested));
+                    self.library_ui.begin_add(path, series, suggested, kind);
+                }
+                Ok(None) => self.folder_pick = None,
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn handle_library_actions(&mut self, actions: Vec<library_page::Action>) {
+        for action in actions {
+            match action {
+                library_page::Action::Play(path) => {
+                    self.shared.library_open.store(false, Ordering::Release);
+                    self.open_media(&path);
+                }
+                library_page::Action::PickSeasonFolder { series } => {
+                    let (sender, receiver) = mpsc::channel();
+                    self.folder_pick = Some((
+                        series.clone(),
+                        crate::media_library::EntryKind::Season,
+                        receiver,
+                    ));
+                    std::thread::spawn(move || {
+                        let picked =
+                            rfd::FileDialog::new().set_title("Choose a season folder").pick_folder();
+                        let _ = sender.send(picked);
+                    });
+                }
+                library_page::Action::PickMovieFile { series } => {
+                    let (sender, receiver) = mpsc::channel();
+                    self.folder_pick = Some((
+                        series.clone(),
+                        crate::media_library::EntryKind::Movie,
+                        receiver,
+                    ));
+                    std::thread::spawn(move || {
+                        let picked = player::media_file_dialog("Choose a movie").pick_file();
+                        let _ = sender.send(picked);
+                    });
+                }
+                library_page::Action::Add { series, new_name, kind, path } => {
+                    let target = match &series {
+                        Some(id) => crate::media_library::SeriesTarget::Existing(id.clone()),
+                        None => crate::media_library::SeriesTarget::New(new_name.clone()),
+                    };
+                    match self.shared.library.add_folder(&target, kind, &path) {
+                        Ok(()) => self
+                            .shared
+                            .notify("Added to library", Some(crate::library::file_name(&path))),
+                        Err(error) => self.shared.toast(
+                            ToastIcon::Warning,
+                            "Could not add to the library",
+                            Some(error),
+                        ),
+                    }
+                    self.library_ui.close_add();
+                }
+                library_page::Action::CancelAdd => self.library_ui.close_add(),
+                library_page::Action::RenameSeries { id, name } => {
+                    self.shared.library.rename_series(&id, &name);
+                    self.library_ui.close_rename();
+                }
+                library_page::Action::CancelRename => self.library_ui.close_rename(),
+                library_page::Action::AddSource => {
+                    self.shared.notify(
+                        "More sources are coming soon",
+                        Some("Jellyfin and other backends will live here.".to_string()),
+                    );
+                }
+                library_page::Action::RemoveSeries(id) => {
+                    self.shared.library.remove_series(&id);
+                    self.shared.notify("Series removed", None);
+                }
+                library_page::Action::RemoveEntry { series, entry } => {
+                    self.shared.library.remove_entry(&series, &entry);
+                    self.shared.notify("Folder removed", None);
+                }
+            }
+        }
+    }
+
     fn draw_error_strip(&mut self, ctx: &mut Context, screen: Rect, title_h: f32) {
         let Some(error) = self.error.clone() else {
             return;

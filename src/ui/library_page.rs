@@ -1,0 +1,1474 @@
+﻿//! The library page: a full-page browse view over the player with a
+//! settings-style sidebar showing the series tree. The content drills in
+//! with Apple-style back chevrons: home, a series, then a season, and
+//! every played item carries a progress bar along its thumbnail.
+
+use crate::media_library::{EntryKind, EntryView, ItemCard, LibraryView, SeriesView};
+use crate::state::Shared;
+use crate::ui::{artwork, dropdown, ellipsize, sheet, strip};
+use rust_glass::accessibility::Role;
+use rust_glass::prelude::*;
+use rust_glass::widgets::button::Button;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+const CARD_GAP: f32 = 14.0;
+/// Title and detail lines under the thumbnail.
+const LABEL_H: f32 = 48.0;
+/// Sidebar width and the page's outer margin.
+const SIDEBAR_W: f32 = 212.0;
+const MARGIN: f32 = 12.0;
+const HEADER_H: f32 = 64.0;
+/// How far a pointer may wander during a press before it counts as a drag
+/// instead of a click on a card.
+const CLICK_SLOP: f32 = strip::CLICK_SLOP;
+/// Uploaded thumbnails unused for this long are dropped from the GPU.
+const IMAGE_KEEP_SECONDS: f64 = 20.0;
+
+/// The thumbnail height for a card of `width`, at 16:9.
+fn thumb_h(card_w: f32) -> f32 {
+    card_w * 9.0 / 16.0
+}
+
+/// The card width that fits the space at hand: about four cards across a
+/// row, within comfortable bounds, so the grid follows the window size.
+fn fit_card_width(available: f32) -> f32 {
+    ((available - CARD_GAP * 3.0) / 4.0).clamp(224.0, 336.0)
+}
+
+/// The watched fraction of a progress entry, for the thumbnail strips.
+fn progress_fraction(progress: Option<crate::media_library::Progress>) -> f32 {
+    match progress {
+        Some(progress) if progress.finished => 1.0,
+        Some(progress) if progress.duration > 0.0 => {
+            (progress.position / progress.duration).clamp(0.0, 1.0) as f32
+        }
+        _ => 0.0,
+    }
+}
+
+/// Where in the library tree the page currently is.
+#[derive(Clone, PartialEq, Default)]
+pub enum Nav {
+    #[default]
+    Home,
+    Continue,
+    Series(String),
+    Season { series: String, entry: String },
+}
+
+/// What the page did this frame, for the app to act on.
+pub enum Action {
+    Play(String),
+    /// Pick a folder of episodes for a season.
+    PickSeasonFolder { series: Option<String> },
+    /// Pick a single video file for a movie.
+    PickMovieFile { series: Option<String> },
+    Add { series: Option<String>, new_name: String, kind: EntryKind, path: String },
+    CancelAdd,
+    RenameSeries { id: String, name: String },
+    CancelRename,
+    RemoveSeries(String),
+    RemoveEntry { series: String, entry: String },
+    /// The placeholder at the bottom of the sidebar; future backends like
+    /// Jellyfin servers will live here.
+    AddSource,
+}
+
+/// State that outlives a single frame.
+#[derive(Default)]
+pub struct LibraryUi {
+    images: HashMap<String, CachedThumb>,
+    failed: HashSet<String>,
+    /// The series context while the "season or movie?" choice is open.
+    pick_kind: Option<Option<String>>,
+    add: Option<AddSheet>,
+    /// The series being renamed and the name typed so far.
+    rename: Option<(String, String)>,
+    nav: Nav,
+    /// Series whose seasons are folded away in the sidebar tree.
+    collapsed: HashSet<String>,
+}
+
+struct CachedThumb {
+    id: ImageId,
+    width: u32,
+    height: u32,
+    last_used: f64,
+}
+
+/// The folder-pending add sheet. The kind was already chosen up front: a
+/// season is a folder of episodes, a movie is a single video file.
+pub struct AddSheet {
+    pub folder: String,
+    pub series: Option<String>,
+    pub new_name: String,
+    pub kind: EntryKind,
+}
+
+impl LibraryUi {
+    /// Opens the season-or-movie choice for a series context.
+    pub fn begin_pick(&mut self, series: Option<String>) {
+        self.pick_kind = Some(series);
+    }
+
+    pub fn close_pick(&mut self) {
+        self.pick_kind = None;
+    }
+
+    pub fn pick_open(&self) -> bool {
+        self.pick_kind.is_some()
+    }
+
+    /// Opens the add sheet for a path the user just picked. `series` is the
+    /// context or matched series; `suggested` is the inferred name for a
+    /// new one.
+    pub fn begin_add(
+        &mut self,
+        path: String,
+        series: Option<String>,
+        suggested: String,
+        kind: EntryKind,
+    ) {
+        self.add = Some(AddSheet { folder: path, series, new_name: suggested, kind });
+    }
+
+    pub fn close_add(&mut self) {
+        self.add = None;
+    }
+
+    pub fn add_open(&self) -> bool {
+        self.add.is_some()
+    }
+
+    /// Opens the rename sheet for a series.
+    pub fn begin_rename(&mut self, id: String, current: String) {
+        self.rename = Some((id, current));
+    }
+
+    pub fn close_rename(&mut self) {
+        self.rename = None;
+    }
+
+    pub fn rename_open(&self) -> bool {
+        self.rename.is_some()
+    }
+
+    /// Falls back to the top when the open series or season was removed.
+    fn heal(&mut self, view: &LibraryView) {
+        let alive = |series: &str, entry: Option<&str>| {
+            view.series.iter().any(|s| {
+                s.id == series
+                    && entry
+                        .map(|entry| s.entries.iter().any(|e| e.id == entry))
+                        .unwrap_or(true)
+            })
+        };
+        match &self.nav {
+            Nav::Series(id) if !alive(id, None) => self.nav = Nav::Home,
+            Nav::Season { series, entry } if !alive(series, Some(entry)) => self.nav = Nav::Home,
+            _ => {}
+        }
+    }
+}
+
+/// Draws the page over `area` (everything below the title bar).
+pub fn draw(
+    ctx: &mut Context,
+    area: Rect,
+    shared: &Arc<Shared>,
+    view: &LibraryView,
+    continue_cards: &[ItemCard],
+    state: &mut LibraryUi,
+    actions: &mut Vec<Action>,
+) {
+    state.heal(view);
+    let dark = ctx.theme.dark;
+    let background = if dark { Color::hex(0x181818) } else { Color::hex(0xF6F6F6) };
+    let id = Id::new("library.page");
+    let layer = ctx.layer(id, Order::Window);
+    ctx.painter(layer, area).fill(area, 0.0, background);
+    // Blocks hover on whatever is underneath, like a real page.
+    ctx.interact(id.with("block"), area, Rect::EVERYTHING, layer, Sense::Hover);
+
+    let sidebar = Rect::from_min_size(
+        area.min + vec2(MARGIN, MARGIN),
+        vec2(SIDEBAR_W, area.height() - MARGIN * 2.0),
+    );
+    let content = Rect::from_min_size(
+        vec2(sidebar.max.x + 16.0, area.min.y + MARGIN),
+        vec2(
+            (area.max.x - sidebar.max.x - 16.0 - MARGIN).max(200.0),
+            area.height() - MARGIN * 2.0,
+        ),
+    );
+    {
+        let mut ui = Ui::new(ctx, layer, id.with("side"), sidebar);
+        sidebar_tree(&mut ui, sidebar, view, state, actions);
+    }
+    {
+        let mut ui = Ui::new(ctx, layer, id.with("content"), content);
+        content_view(&mut ui, content, shared, view, continue_cards, state, actions);
+    }
+
+    // The season-or-movie choice, then the add sheet it leads to.
+    if state.pick_kind.is_some() {
+        kind_sheet(ctx, area, &state.pick_kind.clone().unwrap_or_default(), state, actions);
+    }
+    if let Some(add) = state.add.as_mut() {
+        add_sheet(ctx, area, view, add, actions);
+    }
+    if let Some((id, name)) = state.rename.as_mut() {
+        rename_sheet(ctx, area, id.clone(), name, actions);
+    }
+
+    // Drop thumbnails that have not been drawn for a while.
+    let stale: Vec<String> = state
+        .images
+        .iter()
+        .filter(|(_, thumb)| ctx.time - thumb.last_used > IMAGE_KEEP_SECONDS)
+        .map(|(path, _)| path.clone())
+        .collect();
+    for path in stale {
+        if let Some(thumb) = state.images.remove(&path) {
+            ctx.remove_image(thumb.id);
+        }
+    }
+}
+
+/// The settings-style sidebar: fixed destinations, then the local films
+/// tree, with a source bar at the bottom for future backends (Jellyfin and
+/// other protocols). Right-clicking a series opens a menu to manage it.
+fn sidebar_tree(ui: &mut Ui, rect: Rect, view: &LibraryView, state: &mut LibraryUi, actions: &mut Vec<Action>) {
+    let dark = ui.surface.darkness() > 0.5;
+    let fill = if dark { Color::black(0.22) } else { Color::black(0.035) };
+    let separator = ui.surface.separator_color();
+    ui.painter().fill(rect, 12.0, fill);
+    ui.painter().stroke(rect, 12.0, 0.5, separator);
+    let menu_id = Id::new("library.series-menu");
+    let bar_h = 42.0;
+    let list = Rect::from_min_size(
+        rect.min + vec2(8.0, 8.0),
+        vec2(rect.width() - 16.0, (rect.height() - 16.0 - bar_h).max(0.0)),
+    );
+    let bar = Rect::from_min_size(vec2(rect.min.x + 8.0, list.max.y), vec2(rect.width() - 16.0, bar_h));
+    ui.in_rect("library.sidebar.list", list, |ui| {
+        ScrollArea::new().id("library.sidebar").show(ui, |ui| {
+            if nav_tile(ui, Icon::Home, "Browse", state.nav == Nav::Home) {
+                state.nav = Nav::Home;
+            }
+            if nav_tile(ui, Icon::Play, "Continue watching", state.nav == Nav::Continue) {
+                state.nav = Nav::Continue;
+            }
+            ui.space(10.0);
+            ui.caption("LOCAL FILMS");
+            if view.series.is_empty() {
+                ui.secondary("Nothing here yet.");
+            }
+            for series in &view.series {
+                let selected = match &state.nav {
+                    Nav::Series(id) | Nav::Season { series: id, .. } => id == &series.id,
+                    _ => false,
+                };
+                let expanded = !state.collapsed.contains(&series.id);
+                ui.space(2.0);
+                let (navigated, toggled, menu_at) =
+                    nav_row(ui, 0.0, &series.name, selected, Some(expanded));
+                if let Some(pos) = menu_at {
+                    ui.ctx.set(
+                        menu_id.with("state"),
+                        MenuState { series: series.id.clone(), pos },
+                    );
+                    ui.ctx.set_popup(menu_id, true);
+                }
+                if toggled {
+                    if expanded {
+                        state.collapsed.insert(series.id.clone());
+                    } else {
+                        state.collapsed.remove(&series.id);
+                    }
+                }
+                if navigated {
+                    state.collapsed.remove(&series.id);
+                    state.nav = Nav::Series(series.id.clone());
+                }
+                if expanded {
+                    for entry in &series.entries {
+                        let season = Nav::Season {
+                            series: series.id.clone(),
+                            entry: entry.id.clone(),
+                        };
+                        if nav_row(ui, 30.0, &entry.name, state.nav == season, None).0 {
+                            state.nav = season;
+                        }
+                    }
+                }
+            }
+            ui.space(12.0);
+        });
+    });
+    // The source bar at the bottom: a placeholder for future backends like
+    // Jellyfin servers and other protocol types.
+    let zone = Rect::from_center_size(bar.center(), vec2(bar.width(), 34.0));
+    ui.in_rect("library.add-source", zone, |ui| {
+        if ui.add(Button::new("Add source").plain().width(zone.width())).clicked() {
+            actions.push(Action::AddSource);
+        }
+    });
+    series_menu(ui, view, state, menu_id, actions);
+}
+
+/// What a series' context menu operates on, remembered between frames.
+#[derive(Clone, Default)]
+struct MenuState {
+    series: String,
+    pos: Vec2,
+}
+
+/// The right-click menu of the sidebar's series rows: renaming the series
+/// or removing it and any of its folders.
+fn series_menu(
+    ui: &mut Ui,
+    view: &LibraryView,
+    state: &mut LibraryUi,
+    menu_id: Id,
+    actions: &mut Vec<Action>,
+) {
+    if !ui.ctx.popup_open(menu_id) {
+        return;
+    }
+    let menu: MenuState = ui.ctx.get(menu_id.with("state"));
+    let anchor = Rect::from_min_size(menu.pos, vec2(1.0, 1.0));
+    popup(ui.ctx, menu_id, anchor, 220.0, |ui| {
+        if nav_row(ui, 0.0, "Rename series", false, None).0 {
+            if let Some(series) = view.series.iter().find(|series| series.id == menu.series) {
+                state.begin_rename(series.id.clone(), series.name.clone());
+            }
+            ui.ctx.set_popup(menu_id, false);
+        }
+        if nav_row(ui, 0.0, "Remove series", false, None).0 {
+            actions.push(Action::RemoveSeries(menu.series.clone()));
+            ui.ctx.set_popup(menu_id, false);
+        }
+        if let Some(series) = view.series.iter().find(|series| series.id == menu.series) {
+            for entry in &series.entries {
+                if nav_row(ui, 0.0, &format!("Remove {}", entry.name), false, None).0 {
+                    actions.push(Action::RemoveEntry {
+                        series: menu.series.clone(),
+                        entry: entry.id.clone(),
+                    });
+                    ui.ctx.set_popup(menu_id, false);
+                }
+            }
+        }
+    });
+}
+
+/// The small modal for giving a series a new name.
+fn rename_sheet(
+    ctx: &mut Context,
+    area: Rect,
+    id: String,
+    name: &mut String,
+    actions: &mut Vec<Action>,
+) {
+    // Title, name field, footer: the analytic seed of the measured gaps.
+    // The two closures share the editable name through a cell.
+    let name = std::cell::RefCell::new(name);
+    sheet::with_footer(
+        ctx,
+        area,
+        "library-rename",
+        380.0,
+        208.0,
+        |ui| {
+            let st = TextStyle::new(16.0).weight(Weight::Bold);
+            ui.styled_text("Rename series", st, ui.surface.text_color());
+            ui.space(14.0);
+            ui.add(TextEdit::new(&mut name.borrow_mut()).hint("Series name"));
+        },
+        |ui| {
+            ui.horizontal_right(|ui| {
+                if ui.button("Cancel").clicked() {
+                    actions.push(Action::CancelRename);
+                }
+                ui.space(8.0);
+                if ui.prominent_button("Rename").clicked() {
+                    actions.push(Action::RenameSeries {
+                        id: id.clone(),
+                        name: name.borrow().clone(),
+                    });
+                }
+            });
+        },
+    );
+}
+
+/// A sidebar destination with an icon tile, like the settings window's.
+fn nav_tile(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> bool {
+    let r = ui.allocate_response(vec2(ui.available_width(), 34.0), Sense::Press);
+    ui.ctx.focusable(r.id);
+    if let Some(node) = ui.access(r.id, Role::Tab, r.rect) {
+        node.label(label).selected(selected);
+    }
+    if r.hovered && !selected {
+        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+    }
+    let hover = ui.ctx.animate_bool(r.id.with("h"), r.hovered && !selected, Tuning::SNAP);
+    let fill =
+        if selected { ui.ctx.theme.accent } else { ui.surface.fill_color().fade(hover * 0.7) };
+    let dark = ui.surface.darkness() > 0.5;
+    let (tile_top, tile_bottom, glyph) = if dark {
+        (Color::hex(0x5A5A5E), Color::hex(0x2C2C2E), Color::WHITE)
+    } else {
+        (Color::hex(0xEAEAEC), Color::hex(0xBEC0C4), Color::gray(0.28))
+    };
+    let text_color = if selected { Color::WHITE } else { ui.surface.text_color() };
+    let st = TextStyle::new(13.0).weight(if selected { Weight::Semibold } else { Weight::Medium });
+    let label = ellipsize(ui.ctx, label, &st, (ui.available_width() - 46.0).max(24.0));
+    let layout = ui.layout_text(&label, &st);
+    let mut p = ui.painter();
+    p.fill(r.rect, 7.0, fill);
+    let tile =
+        Rect::from_center_size(vec2(r.rect.min.x + 18.0, r.rect.center().y), Vec2::splat(20.0));
+    p.gradient(tile, 6.0, tile_top, tile_bottom, vec2(0.0, 1.0));
+    p.icon(tile.center(), 15.0, icon, glyph);
+    p.text(vec2(r.rect.min.x + 36.0, r.rect.center().y - layout.size.y * 0.5), &layout, text_color);
+    ui.focus_ring(r.id, r.rect, 7.0);
+    r.clicked
+}
+
+/// A row of the tree; `indent` nests seasons under their series. A series
+/// row carries a disclosure chevron that folds its seasons away. Returns
+/// whether the row was clicked, the chevron was toggled, and where a
+/// right-click asked for the row's context menu.
+#[allow(clippy::type_complexity)]
+fn nav_row(
+    ui: &mut Ui,
+    indent: f32,
+    label: &str,
+    selected: bool,
+    expanded: Option<bool>,
+) -> (bool, bool, Option<Vec2>) {
+    let r = ui.allocate_response(vec2(ui.available_width(), 26.0), Sense::Press);
+    ui.ctx.focusable(r.id);
+    if let Some(node) = ui.access(r.id, Role::Tab, r.rect) {
+        node.label(label).selected(selected);
+    }
+    if r.hovered && !selected {
+        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+    }
+    let hover = ui.ctx.animate_bool(r.id.with("h"), r.hovered && !selected, Tuning::SNAP);
+    let fill =
+        if selected { ui.ctx.theme.accent } else { ui.surface.fill_color().fade(hover * 0.6) };
+    let text_color = if selected { Color::WHITE } else { ui.surface.text_color().fade(0.85) };
+    let st = TextStyle::new(12.5).weight(if selected { Weight::Semibold } else { Weight::Medium });
+    // Long titles must never leak out of the sidebar.
+    let max_text = ui.available_width() - 24.0 - indent - if expanded.is_some() { 18.0 } else { 0.0 };
+    let label = ellipsize(ui.ctx, label, &st, max_text.max(24.0));
+    let layout = ui.layout_text(&label, &st);
+    let text_x = r.rect.min.x + 12.0 + indent + if expanded.is_some() { 18.0 } else { 0.0 };
+    let chevron = expanded.map(|_| {
+        Rect::from_center_size(
+            vec2(r.rect.min.x + 10.0 + indent, r.rect.center().y),
+            vec2(18.0, 26.0),
+        )
+    });
+    let chev = chevron.map(|hit| ui.interact(r.id.with("disclose"), hit, Sense::Click));
+    if chev.as_ref().map(|chev| chev.hovered).unwrap_or(false) {
+        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+    }
+    let mut p = ui.painter();
+    p.fill(r.rect, 6.0, fill);
+    if let Some(chev) = &chev {
+        let glyph = if expanded.unwrap_or(false) { Icon::ChevronDown } else { Icon::ChevronRight };
+        p.icon(chev.rect.center(), 12.0, glyph, text_color);
+    }
+    p.text(vec2(text_x, r.rect.center().y - layout.size.y * 0.5), &layout, text_color);
+    ui.focus_ring(r.id, r.rect, 6.0);
+    let toggled = chev.map(|chev| chev.clicked).unwrap_or(false);
+    let menu_at = r.secondary_clicked.then_some(r.pointer).flatten();
+    (r.clicked, toggled, menu_at)
+}
+
+/// The content for the current place in the tree.
+fn content_view(
+    ui: &mut Ui,
+    rect: Rect,
+    shared: &Arc<Shared>,
+    view: &LibraryView,
+    continue_cards: &[ItemCard],
+    state: &mut LibraryUi,
+    actions: &mut Vec<Action>,
+) {
+    match state.nav.clone() {
+        Nav::Home => home_view(ui, rect, shared, view, continue_cards, state, actions),
+        Nav::Continue => continue_view(ui, rect, shared, continue_cards, state, actions),
+        Nav::Series(id) => match view.series.iter().find(|s| s.id == id) {
+            Some(series) => series_view(ui, rect, shared, series, state, actions),
+            None => state.nav = Nav::Home,
+        },
+        Nav::Season { series, entry } => match view.series.iter().find(|s| s.id == series) {
+            Some(series) => match series.entries.iter().find(|e| e.id == entry) {
+                Some(entry) => season_view(ui, rect, shared, series, entry, state, actions),
+                None => state.nav = Nav::Series(series.id.clone()),
+            },
+            None => state.nav = Nav::Home,
+        },
+    }
+}
+
+/// Home: the continue row and the series grid.
+fn home_view(
+    ui: &mut Ui,
+    rect: Rect,
+    shared: &Arc<Shared>,
+    view: &LibraryView,
+    continue_cards: &[ItemCard],
+    state: &mut LibraryUi,
+    actions: &mut Vec<Action>,
+) {
+    page_header(
+        ui,
+        rect,
+        state,
+        None,
+        "Library",
+        HeaderControls { add: Some(None) },
+    );
+    let body = below(rect, HEADER_H);
+    ui.in_rect("home.body", body, |ui| {
+        if view.series.is_empty() {
+            empty_state(ui, state);
+            return;
+        }
+        ScrollArea::new().id("library.scroll").show(ui, |ui| {
+            if !continue_cards.is_empty() {
+                ui.strong("Continue watching");
+                ui.space(8.0);
+                let card_w = fit_card_width(ui.available_width());
+                card_row(ui, state, continue_cards, "library.continue", card_w, actions, |card| {
+                    shared.library.progress_for(&card.path)
+                });
+                ui.space(14.0);
+            }
+            ui.strong("All films");
+            ui.space(8.0);
+            let card_w = fit_card_width(ui.available_width());
+            for chunk in view.series.chunks(per_row(ui, card_w)) {
+                ui.horizontal(|ui| {
+                    for series in chunk {
+                        show_series_card(ui, state, series, card_w);
+                        ui.space(CARD_GAP);
+                    }
+                });
+                ui.space(6.0);
+            }
+            ui.space(24.0);
+        });
+    });
+}
+/// Continue watching as a wrapping grid of cards.
+fn continue_view(
+    ui: &mut Ui,
+    rect: Rect,
+    shared: &Arc<Shared>,
+    continue_cards: &[ItemCard],
+    state: &mut LibraryUi,
+    actions: &mut Vec<Action>,
+) {
+    page_header(
+        ui,
+        rect,
+        state,
+        None,
+        "Continue watching",
+        HeaderControls::default(),
+    );
+    let body = below(rect, HEADER_H);
+    ui.in_rect("continue.body", body, |ui| {
+        if continue_cards.is_empty() {
+            ui.secondary("Nothing in progress. Play something from your library.");
+            return;
+        }
+        ScrollArea::new().id("library.continue-scroll").show(ui, |ui| {
+            let card_w = fit_card_width(ui.available_width());
+            for chunk in continue_cards.chunks(per_row(ui, card_w)) {
+                ui.horizontal(|ui| {
+                    for card in chunk {
+                        show_card(
+                            ui,
+                            state,
+                            card,
+                            card_w,
+                            shared.library.progress_for(&card.path),
+                            actions,
+                        );
+                        ui.space(CARD_GAP);
+                    }
+                });
+                ui.space(6.0);
+            }
+            ui.space(24.0);
+        });
+    });
+}
+
+/// One series, in the shape of a streaming service: a full-width hero of
+/// the first episode's art fading into the page, the title and details over
+/// the fade, a resume button, the cast and crew, then the folders.
+fn series_view(
+    ui: &mut Ui,
+    rect: Rect,
+    shared: &Arc<Shared>,
+    series: &SeriesView,
+    state: &mut LibraryUi,
+    actions: &mut Vec<Action>,
+) {
+    let dark = ui.surface.darkness() > 0.5;
+    let background = if dark { Color::hex(0x181818) } else { Color::hex(0xF6F6F6) };
+    // The hero grows with the width so the cover crop stays the same shape
+    // at every window size, but never takes more than about half of the
+    // page height — a wide, short window must not swallow the content.
+    let hero_h = (rect.width() * 0.385)
+        .clamp(260.0, 520.0)
+        .min((rect.height() * 0.55).max(260.0));
+    let hero = Rect::from_min_size(rect.min, vec2(rect.width(), hero_h));
+    let placeholder = if dark { Color::white(0.05) } else { Color::black(0.05) };
+
+    // Everything is measured and interacted with before any painting, so
+    // the painters never overlap the ui borrow.
+    let texture = thumbnail(state, ui.ctx, &series.thumb);
+    let title_st = TextStyle::new(28.0).weight(Weight::Bold);
+    let title_layout = ui.layout_text(&series.name, &title_st);
+    let meta_st = TextStyle::new(12.5).weight(Weight::Medium);
+    let meta = meta_line(series);
+    let meta = ellipsize(ui.ctx, &meta, &meta_st, rect.width() - 68.0);
+    let meta_layout = ui.layout_text(&meta, &meta_st);
+    let pill_st = TextStyle::new(13.5).weight(Weight::Semibold);
+    let float_st = TextStyle::new(12.5).weight(Weight::Medium);
+    let back_layout = ui.layout_text("Library", &float_st);
+    let add_layout = ui.layout_text("Add a film", &float_st);
+    let target = shared.library.resume_target(&series.id);
+    let resume_label = match &target {
+        Some((_, position, true)) => format!("Resume {}", crate::ui::format_time(*position)),
+        _ => "Play".to_string(),
+    };
+    let resume_layout = ui.layout_text(&resume_label, &pill_st);
+
+    // The text block is laid out from the bottom edge with explicit gaps so
+    // nothing ever touches.
+    let pad = 34.0;
+    let pill_h = 38.0;
+    let pill_y = hero.max.y - 18.0 - pill_h;
+    let pill = Rect::from_min_size(vec2(hero.min.x + pad, pill_y), vec2(196.0, pill_h));
+    let meta_y = pill_y - 10.0 - meta_layout.size.y;
+    let title_y = meta_y - 12.0 - title_layout.size.y;
+
+    // Floating controls over the art, inset by the padding.
+    let back_hit = Rect::from_min_size(hero.min + vec2(18.0, 15.0), vec2(84.0, 30.0));
+    let back = ui.interact(ui.make_id("series.back"), back_hit, Sense::Click);
+    if let Some(node) = ui.access(back.id, Role::Button, back_hit) {
+        node.label("Back to Library");
+    }
+    if back.hovered {
+        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+    }
+    let add_hit = Rect::from_min_size(
+        vec2(hero.max.x - 18.0 - 96.0, hero.min.y + 15.0),
+        vec2(96.0, 30.0),
+    );
+    let add = ui.interact(ui.make_id("series.add"), add_hit, Sense::Click);
+    if let Some(node) = ui.access(add.id, Role::Button, add_hit) {
+        node.label("Add a film");
+    }
+    if add.hovered {
+        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+    }
+    let pad = 34.0;
+    let resume = ui.interact(ui.make_id("series.resume"), pill, Sense::Click);
+    if let Some(node) = ui.access(resume.id, Role::Button, pill) {
+        node.label("Resume");
+    }
+    if resume.hovered {
+        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+    }
+    let lift = ui.ctx.animate_bool(resume.id.with("h"), resume.hovered, Tuning::SNAP);
+
+    if back.clicked {
+        state.nav = Nav::Home;
+        ui.ctx.request_relayout();
+    }
+    if add.clicked {
+        state.begin_pick(Some(series.id.clone()));
+    }
+
+    let scrim = Color::BLACK.alpha(0.45);
+    let fade_h = (hero.height() * 0.65).min(260.0);
+    let fade = Rect::from_min_size(
+        vec2(hero.min.x, hero.max.y - fade_h),
+        vec2(hero.width(), fade_h),
+    );
+    let mut p = ui.painter();
+    p.fill(hero, 0.0, placeholder);
+    // The art fills the banner's width at its own aspect ratio; the
+    // overflow past the banner's capped height is cropped, never stretched.
+    if let Some((image, width, height)) = &texture {
+        p.image(hero, 0.0, *image, artwork::cover_uv(*width, *height, hero), Color::WHITE);
+    } else {
+        p.icon(hero.center(), 44.0, Icon::Layers, Color::WHITE.fade(0.3));
+    }
+    // The fade that the title, details and buttons sit on.
+    p.gradient(fade, 0.0, Color::BLACK.alpha(0.0), Color::BLACK.alpha(0.6), vec2(0.0, 1.0));
+    p.gradient(fade, 0.0, Color::BLACK.alpha(0.0), background, vec2(0.0, 1.0));
+    // Floating controls over the art.
+    p.fill(back_hit, Corner::Capsule, scrim);
+    p.icon(vec2(back_hit.min.x + 16.0, back_hit.center().y), 12.0, Icon::ChevronLeft, Color::WHITE);
+    p.text(
+        vec2(back_hit.min.x + 26.0, back_hit.center().y - back_layout.size.y * 0.5),
+        &back_layout,
+        Color::WHITE,
+    );
+    p.fill(add_hit, Corner::Capsule, scrim);
+    p.icon(vec2(add_hit.min.x + 16.0, add_hit.center().y), 11.0, Icon::Plus, Color::WHITE);
+    p.text(
+        vec2(add_hit.min.x + 26.0, add_hit.center().y - add_layout.size.y * 0.5),
+        &add_layout,
+        Color::WHITE,
+    );
+    // Title and details over the fade.
+    p.text(vec2(hero.min.x + pad, title_y), &title_layout, Color::WHITE);
+    p.text(
+        vec2(hero.min.x + pad, title_y + title_layout.size.y + 8.0),
+        &meta_layout,
+        Color::WHITE.fade(0.8),
+    );
+    // The resume pill.
+    p.fill(pill, 19.0, Color::WHITE.alpha((0.9 + 0.1 * lift).min(1.0)));
+    p.text_centered(pill, &resume_layout, Color::hex(0x141414), 1.0);
+    if resume.clicked && let Some((path, _, _)) = target {
+        actions.push(Action::Play(path));
+    }
+    // The scrolled content below the hero: cast, then the folders.
+    let list = Rect::from_min_size(
+        vec2(rect.min.x, hero.max.y),
+        vec2(rect.width(), (rect.height() - hero_h).max(0.0)),
+    );
+    ui.in_rect("series.list", list, |ui| {
+        ScrollArea::new().id("library.series-scroll").show(ui, |ui| {
+            if !series.contributors.is_empty() {
+                ui.strong("Cast and Crew");
+                ui.space(10.0);
+                ScrollArea::horizontal().id("library.cast").height(96.0).show(ui, |ui| {
+                    for name in &series.contributors {
+                        avatar_tile(ui, name);
+                        ui.space(12.0);
+                    }
+                });
+                ui.space(12.0);
+            }
+            if series.entries.is_empty() {
+                ui.secondary("This series has no folders yet. Add one with the button above.");
+                return;
+            }
+            let card_w = fit_card_width(ui.available_width());
+            for entry in &series.entries {
+                let st = TextStyle::new(14.0).weight(Weight::Semibold);
+                ui.styled_text(&entry.name, st, ui.surface.text_color());
+                // Each row keeps its own scroll position.
+                ui.scope_id(Id::new(entry.id.as_str()), |ui| {
+                    card_row(ui, state, &entry.items, "library.row", card_w, actions, |card| {
+                        shared.library.progress_for(&card.path)
+                    });
+                });
+                ui.space(10.0);
+            }
+            ui.space(16.0);
+        });
+    });
+}
+
+/// The details line under a hero title.
+fn meta_line(series: &SeriesView) -> String {
+    let mut parts = Vec::new();
+    if series.episodes > 0 {
+        parts.push(if series.episodes == 1 { "1 episode".into() } else { format!("{} episodes", series.episodes) });
+    }
+    if series.movies > 0 {
+        parts.push(if series.movies == 1 { "1 movie".into() } else { format!("{} movies", series.movies) });
+    }
+    if series.runtime > 0.0 {
+        let total = series.runtime as i64;
+        let hours = total / 3600;
+        let minutes = (total % 3600) / 60;
+        parts.push(if hours > 0 { format!("{hours} hr {minutes} min") } else { format!("{minutes} min") });
+    }
+    if !series.resolution.is_empty() {
+        parts.push(series.resolution.clone());
+    }
+    parts.extend(series.genres.iter().cloned());
+    parts.join("  ·  ")
+}
+
+/// One cast or crew chip: an initial monogram in a soft circle, the name
+/// beneath.
+fn avatar_tile(ui: &mut Ui, name: &str) {
+    const SIZE: f32 = 56.0;
+    const LABEL: f32 = 30.0;
+    let response = ui.allocate_response(vec2(SIZE, SIZE + LABEL), Sense::Hover);
+    let circle = Rect::from_center_size(
+        vec2(response.rect.center().x, response.rect.min.y + SIZE * 0.5),
+        Vec2::splat(SIZE),
+    );
+    let initials: String = name
+        .split_whitespace()
+        .take(2)
+        .filter_map(|word| word.chars().next())
+        .flat_map(|c| c.to_uppercase())
+        .collect();
+    let st = TextStyle::new(18.0).weight(Weight::Semibold);
+    let layout = ui.layout_text(&initials, &st);
+    let name_st = TextStyle::new(10.5);
+    let short = ellipsize(ui.ctx, name, &name_st, 72.0);
+    let name_layout = ui.layout_text(&short, &name_st);
+    let text_color = ui.surface.text_color();
+    let faded = text_color.fade(0.6);
+    let accent = ui.ctx.theme.accent;
+    let mut p = ui.painter();
+    p.gradient(circle, Corner::Capsule, accent.fade(0.75), accent.fade(0.45), vec2(0.0, 1.0));
+    p.text_centered(circle, &layout, Color::WHITE, 1.0);
+    p.text_centered(
+        Rect::from_min_size(
+            vec2(response.rect.center().x - 36.0, circle.max.y + 4.0),
+            vec2(72.0, 14.0),
+        ),
+        &name_layout,
+        faded,
+        1.0,
+    );
+}
+
+/// One season or movie folder, as a list of episode rows.
+fn season_view(
+    ui: &mut Ui,
+    rect: Rect,
+    shared: &Arc<Shared>,
+    series: &SeriesView,
+    entry: &EntryView,
+    state: &mut LibraryUi,
+    actions: &mut Vec<Action>,
+) {
+    page_header(
+        ui,
+        rect,
+        state,
+        Some((&series.name, Nav::Series(series.id.clone()))),
+        &entry.name,
+        HeaderControls::default(),
+    );
+    let body = below(rect, HEADER_H);
+    ui.in_rect("season.body", body, |ui| {
+        if entry.items.is_empty() {
+            ui.secondary("This folder has no video files.");
+            return;
+        }
+        ScrollArea::new().id("library.season-scroll").show(ui, |ui| {
+            for (position, card) in entry.items.iter().enumerate() {
+                episode_row(
+                    ui,
+                    state,
+                    card,
+                    position,
+                    shared.library.progress_for(&card.path),
+                    actions,
+                );
+                ui.space(6.0);
+            }
+            ui.space(16.0);
+        });
+    });
+}
+
+/// The buttons shown at the right of a content header.
+#[derive(Default)]
+struct HeaderControls {
+    /// Outer `Some` shows the add button; the inner one is the series the
+    /// folder joins, or none for a brand-new series.
+    add: Option<Option<String>>,
+}
+
+/// The content header: an Apple-style back chevron, the title, and an
+/// optional add button on the right. Series are managed from the sidebar's
+/// right-click menu instead of a header button.
+fn page_header(
+    ui: &mut Ui,
+    rect: Rect,
+    state: &mut LibraryUi,
+    back: Option<(&str, Nav)>,
+    title: &str,
+    controls: HeaderControls,
+) {
+    let header = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER_H));
+    let title_style = TextStyle::new(21.0).weight(Weight::Bold);
+    let title_layout = ui.layout_text(title, &title_style);
+    let text_color = ui.surface.text_color();
+    ui.in_rect("library.header", header, |ui| {
+        // Without a back row the title sits centered in the header; with
+        // one, the chevron row takes the top and the title moves down.
+        let y = if back.is_some() {
+            header.min.y + 30.0
+        } else {
+            header.min.y + (HEADER_H - title_layout.size.y) * 0.5
+        };
+        let title_center = y + title_layout.size.y * 0.5;
+        if let Some((label, target)) = back
+            && back_button(ui, label)
+        {
+            state.nav = target;
+            ui.ctx.request_relayout();
+        }
+        ui.painter().text(vec2(header.min.x, y), &title_layout, text_color);
+        if let Some(series) = &controls.add {
+            let button_rect = Rect::from_center_size(
+                vec2(header.max.x - 66.0, title_center),
+                vec2(132.0, 32.0),
+            );
+            let series = series.clone();
+            ui.in_rect("library.header.add", button_rect, move |ui| {
+                if ui.add(Button::new("Add a film").icon(Icon::Plus)).clicked() {
+                    state.begin_pick(series);
+                }
+            });
+        }
+    });
+}
+
+/// A small capsule with a left chevron and the destination's name.
+fn back_button(ui: &mut Ui, label: &str) -> bool {
+    let st = TextStyle::new(12.5).weight(Weight::Medium);
+    let layout = ui.layout_text(label, &st);
+    let width = 34.0 + layout.size.x;
+    let r = ui.allocate_response(vec2(width, 24.0), Sense::Click);
+    ui.ctx.focusable(r.id);
+    if let Some(node) = ui.access(r.id, Role::Button, r.rect) {
+        node.label(format!("Back to {label}"));
+    }
+    if r.hovered {
+        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+    }
+    let hover = ui.ctx.animate_bool(r.id.with("h"), r.hovered, Tuning::SNAP);
+    let color = ui.surface.text_color().fade(0.75);
+    let fill = ui.surface.fill_color().fade(hover * 0.8);
+    let mut p = ui.painter();
+    p.fill(r.rect, Corner::Capsule, fill);
+    p.icon(vec2(r.rect.min.x + 12.0, r.rect.center().y), 11.0, Icon::ChevronLeft, color);
+    p.text(
+        vec2(r.rect.min.x + 22.0, r.rect.center().y - layout.size.y * 0.5),
+        &layout,
+        color,
+    );
+    r.clicked
+}
+
+/// Everything under the fixed header.
+fn below(rect: Rect, header_h: f32) -> Rect {
+    Rect::from_min_size(
+        vec2(rect.min.x, rect.min.y + header_h),
+        vec2(rect.width(), (rect.height() - header_h).max(0.0)),
+    )
+}
+
+/// The centered hint shown before anything is registered.
+fn empty_state(ui: &mut Ui, state: &mut LibraryUi) {
+    ui.space(140.0);
+    ui.vertical(ui.available_width(), |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.strong("Your library is empty");
+        });
+        ui.space(4.0);
+        ui.horizontal_centered(|ui| {
+            ui.secondary("Add a folder of episodes as a season, or a movie.");
+        });
+        ui.space(16.0);
+        ui.horizontal_centered(|ui| {
+            if ui.add(Button::new("Add a film").prominent().icon(Icon::Plus)).clicked() {
+                state.begin_pick(None);
+            }
+        });
+    });
+}
+
+/// A horizontal row of item cards: slid by dragging, paged with the end
+/// arrows. The generic strip lives in `ui::strip`; this only renders cards.
+fn card_row(
+    ui: &mut Ui,
+    state: &mut LibraryUi,
+    cards: &[ItemCard],
+    scroll_id: &'static str,
+    card_w: f32,
+    actions: &mut Vec<Action>,
+    progress: impl Fn(&ItemCard) -> Option<crate::media_library::Progress>,
+) {
+    let row_h = thumb_h(card_w) + LABEL_H;
+    strip::hstrip(ui, scroll_id, cards.len(), card_w, CARD_GAP, row_h, |ui, index| {
+        show_card(
+            ui,
+            state,
+            &cards[index],
+            card_w,
+            progress(&cards[index]),
+            actions,
+        );
+    });
+}
+
+fn per_row(ui: &mut Ui, card_w: f32) -> usize {
+    (((ui.available_width() + CARD_GAP) / (card_w + CARD_GAP)).floor() as usize).max(1)
+}
+
+/// One thumbnail card: picture, progress bar at its bottom edge, title and
+/// detail beneath. Clicking plays the file and closes the page. Holding and
+/// moving is a row drag, so a wander past the click slop never plays.
+fn show_card(
+    ui: &mut Ui,
+    state: &mut LibraryUi,
+    card: &ItemCard,
+    card_w: f32,
+    progress: Option<crate::media_library::Progress>,
+    actions: &mut Vec<Action>,
+) {
+    let thumb_h = thumb_h(card_w);
+    let response = ui.allocate_response(vec2(card_w, thumb_h + LABEL_H), Sense::Click);
+    if let Some(node) = ui.access(response.id, Role::Button, response.rect) {
+        node.label(&card.title);
+    }
+    ui.ctx.focusable(response.id);
+    if response.hovered {
+        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+    }
+    let grow = 1.0 + 0.05 * ui.ctx.animate_bool(response.id.with("hover"), response.hovered, Tuning::SNAP);
+    let thumb = Rect::from_center_size(
+        response.rect.center() - vec2(0.0, LABEL_H * 0.5),
+        vec2(card_w * grow, thumb_h * grow),
+    );
+    let title_style = TextStyle::new(13.0).weight(Weight::Medium);
+    let detail_style = TextStyle::new(11.5);
+    let title = ellipsize(ui.ctx, &card.title, &title_style, card_w);
+    let detail = ellipsize(ui.ctx, &card.detail, &detail_style, card_w);
+    let title_layout = ui.layout_text(&title, &title_style);
+    let detail_layout = ui.layout_text(&detail, &detail_style);
+    let image = thumbnail(state, ui.ctx, &card.thumb);
+    let fraction = progress_fraction(progress);
+
+    let dark = ui.surface.darkness() > 0.5;
+    let placeholder = if dark { Color::white(0.07) } else { Color::black(0.06) };
+    let text_color = ui.surface.text_color();
+    let dim_color = text_color.fade(0.35);
+    let faded = text_color.fade(0.6);
+    let accent = ui.ctx.theme.accent;
+    let mut p = ui.painter();
+    p.fill(thumb, 8.0, placeholder);
+    if let Some((image, width, height)) = image {
+        p.image(thumb, 8.0, image, artwork::cover_uv(width, height, thumb), Color::WHITE);
+    } else {
+        p.icon(thumb.center(), 26.0, Icon::Photo, dim_color);
+    }
+    artwork::progress_strip(&mut p, thumb, fraction, accent);
+    p.text(
+        vec2(response.rect.min.x, response.rect.min.y + thumb_h + 7.0),
+        &title_layout,
+        text_color,
+    );
+    p.text(
+        vec2(response.rect.min.x, response.rect.min.y + thumb_h + 27.0),
+        &detail_layout,
+        faded,
+    );
+    // Travel must be read every frame while held; a press that slid is a
+    // row drag, and its release must not play.
+    let travel = strip::travel(ui, &response);
+    if response.clicked && travel <= CLICK_SLOP {
+        actions.push(Action::Play(card.path.clone()));
+    }
+}
+
+/// A series card for the home grid: the series' first thumbnail, its name
+/// and a count summary. Clicking drills in.
+fn show_series_card(ui: &mut Ui, state: &mut LibraryUi, series: &SeriesView, card_w: f32) {
+    let thumb_h = thumb_h(card_w);
+    let response = ui.allocate_response(vec2(card_w, thumb_h + LABEL_H), Sense::Click);
+    if let Some(node) = ui.access(response.id, Role::Button, response.rect) {
+        node.label(&series.name);
+    }
+    ui.ctx.focusable(response.id);
+    if response.hovered {
+        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+    }
+    let grow = 1.0 + 0.05 * ui.ctx.animate_bool(response.id.with("hover"), response.hovered, Tuning::SNAP);
+    let thumb = Rect::from_center_size(
+        response.rect.center() - vec2(0.0, LABEL_H * 0.5),
+        vec2(card_w * grow, thumb_h * grow),
+    );
+    let title_style = TextStyle::new(13.0).weight(Weight::Medium);
+    let detail_style = TextStyle::new(11.5);
+    let caption = counts_text(series);
+    let title = ellipsize(ui.ctx, &series.name, &title_style, card_w);
+    let detail = ellipsize(ui.ctx, &caption, &detail_style, card_w);
+    let title_layout = ui.layout_text(&title, &title_style);
+    let detail_layout = ui.layout_text(&detail, &detail_style);
+    let image = thumbnail(state, ui.ctx, &series.thumb);
+
+    let dark = ui.surface.darkness() > 0.5;
+    let placeholder = if dark { Color::white(0.07) } else { Color::black(0.06) };
+    let text_color = ui.surface.text_color();
+    let dim_color = text_color.fade(0.35);
+    let faded = text_color.fade(0.6);
+    let mut p = ui.painter();
+    p.fill(thumb, 8.0, placeholder);
+    if let Some((image, width, height)) = image {
+        p.image(thumb, 8.0, image, artwork::cover_uv(width, height, thumb), Color::WHITE);
+    } else {
+        p.icon(thumb.center(), 26.0, Icon::Layers, dim_color);
+    }
+    p.text(
+        vec2(response.rect.min.x, response.rect.min.y + thumb_h + 7.0),
+        &title_layout,
+        text_color,
+    );
+    p.text(
+        vec2(response.rect.min.x, response.rect.min.y + thumb_h + 27.0),
+        &detail_layout,
+        faded,
+    );
+    if response.clicked {
+        state.collapsed.remove(&series.id);
+        state.nav = Nav::Series(series.id.clone());
+        ui.ctx.request_relayout();
+    }
+}
+
+/// One row in a season: small thumbnail with its progress bar, the episode
+/// number and title, and the detail line. Clicking plays the file.
+fn episode_row(
+    ui: &mut Ui,
+    state: &mut LibraryUi,
+    card: &ItemCard,
+    position: usize,
+    progress: Option<crate::media_library::Progress>,
+    actions: &mut Vec<Action>,
+) {
+    const THUMB_W: f32 = 160.0;
+    const ROW_THUMB_H: f32 = 90.0;
+    const ROW_H: f32 = 106.0;
+    let width = ui.available_width();
+    let response = ui.allocate_response(vec2(width, ROW_H), Sense::Click);
+    if let Some(node) = ui.access(response.id, Role::Button, response.rect) {
+        node.label(&card.title);
+    }
+    ui.ctx.focusable(response.id);
+    if response.hovered {
+        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+    }
+    let hover = ui.ctx.animate_bool(response.id.with("hover"), response.hovered, Tuning::SNAP);
+    let thumb = Rect::from_min_size(
+        response.rect.min + vec2(6.0, (ROW_H - ROW_THUMB_H) * 0.5),
+        vec2(THUMB_W, ROW_THUMB_H),
+    );
+    let title_style = TextStyle::new(13.0).weight(Weight::Medium);
+    let detail_style = TextStyle::new(11.5);
+    let title = ellipsize(
+        ui.ctx,
+        &format!("{}. {}", position + 1, card.title),
+        &title_style,
+        width - THUMB_W - 44.0,
+    );
+    let detail = ellipsize(ui.ctx, &card.detail, &detail_style, width - THUMB_W - 44.0);
+    let title_layout = ui.layout_text(&title, &title_style);
+    let detail_layout = ui.layout_text(&detail, &detail_style);
+    let image = thumbnail(state, ui.ctx, &card.thumb);
+
+    let dark = ui.surface.darkness() > 0.5;
+    // Apple-style alternating rows.
+    let zebra = if position.is_multiple_of(2) {
+        if dark { Color::white(0.032) } else { Color::black(0.032) }
+    } else {
+        Color::white(0.0)
+    };
+    let hover_fill = if dark { Color::white(0.045) } else { Color::black(0.04) };
+    let placeholder = if dark { Color::white(0.07) } else { Color::black(0.06) };
+    let text_color = ui.surface.text_color();
+    let dim_color = text_color.fade(0.35);
+    let faded = text_color.fade(0.6);
+    let accent = ui.ctx.theme.accent;
+    let mut p = ui.painter();
+    p.fill(response.rect, 8.0, zebra);
+    p.fill(response.rect, 8.0, hover_fill.fade(hover));
+    p.fill(thumb, 6.0, placeholder);
+    if let Some((image, width, height)) = image {
+        p.image(thumb, 6.0, image, artwork::cover_uv(width, height, thumb), Color::WHITE);
+    } else {
+        p.icon(thumb.center(), 22.0, Icon::Photo, dim_color);
+    }
+    artwork::progress_strip(&mut p, thumb, progress_fraction(progress), accent);
+    p.text(
+        vec2(thumb.max.x + 16.0, response.rect.min.y + 22.0),
+        &title_layout,
+        text_color,
+    );
+    p.text(
+        vec2(thumb.max.x + 16.0, response.rect.min.y + 44.0),
+        &detail_layout,
+        faded,
+    );
+    if response.clicked {
+        actions.push(Action::Play(card.path.clone()));
+    }
+}
+
+fn counts_text(series: &SeriesView) -> String {
+    let mut parts = Vec::new();
+    if series.seasons > 0 {
+        parts.push(if series.seasons == 1 {
+            "1 season".to_string()
+        } else {
+            format!("{} seasons", series.seasons)
+        });
+    }
+    if series.movies > 0 {
+        parts.push(if series.movies == 1 {
+            "1 movie".to_string()
+        } else {
+            format!("{} movies", series.movies)
+        });
+    }
+    if series.episodes > 0 {
+        parts.push(format!("{} episodes", series.episodes));
+    }
+    parts.join(" \u{b7} ")
+}
+
+/// The uploaded texture for a card's cached thumbnail, loading the PNG once.
+/// Returns the texture and its pixel size, for aspect-correct cropping.
+fn thumbnail(state: &mut LibraryUi, ctx: &mut Context, path: &Option<String>) -> Option<(ImageId, u32, u32)> {
+    let path = path.as_ref()?;
+    if let Some(thumb) = state.images.get_mut(path) {
+        thumb.last_used = ctx.time;
+        return Some((thumb.id, thumb.width, thumb.height));
+    }
+    if state.failed.contains(path) {
+        return None;
+    }
+    let decoded = image::open(path).ok()?.to_rgba8();
+    let (width, height) = decoded.dimensions();
+    if width == 0 || height == 0 {
+        state.failed.insert(path.clone());
+        return None;
+    }
+    let id = ctx.add_image(width, height, decoded.into_raw());
+    state.images.insert(
+        path.clone(),
+        CachedThumb { id, width, height, last_used: ctx.time },
+    );
+    Some((id, width, height))
+}
+
+/// The first step of adding: choose whether the new content is a season
+/// (a folder of episodes) or a movie (a single video file). The file or
+/// folder dialog only opens once the kind is known.
+fn kind_sheet(
+    ctx: &mut Context,
+    area: Rect,
+    series: &Option<String>,
+    state: &mut LibraryUi,
+    actions: &mut Vec<Action>,
+) {
+    sheet::show(ctx, area, "library-pick", 400.0, 240.0, |ui| {
+        let st = TextStyle::new(16.0).weight(Weight::Bold);
+        ui.styled_text("Add to Library", st, ui.surface.text_color());
+        ui.space(2.0);
+        ui.secondary("What are you adding?");
+        ui.space(12.0);
+        if kind_tile(ui, Id::new("library-pick.season"), Icon::Folder, "Season", "A folder of episodes") {
+            actions.push(Action::PickSeasonFolder { series: series.clone() });
+            state.close_pick();
+        }
+        ui.space(8.0);
+        if kind_tile(ui, Id::new("library-pick.movie"), Icon::Play, "Movie", "A single video file") {
+            actions.push(Action::PickMovieFile { series: series.clone() });
+            state.close_pick();
+        }
+    });
+}
+
+/// One choice tile: an icon tile, the kind's name and what it expects.
+fn kind_tile(ui: &mut Ui, id: Id, icon: Icon, label: &str, caption: &str) -> bool {
+    let r = ui.allocate_response(vec2(ui.available_width(), 64.0), Sense::Click);
+    let hit = ui.interact(id, r.rect, Sense::Click);
+    ui.ctx.focusable(id);
+    if let Some(node) = ui.access(id, Role::Button, r.rect) {
+        node.label(label);
+    }
+    if hit.hovered {
+        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+    }
+    let hover = ui.ctx.animate_bool(id.with("h"), hit.hovered, Tuning::SNAP);
+    let dark = ui.surface.darkness() > 0.5;
+    let fill = if dark {
+        Color::white(0.05 + 0.05 * hover)
+    } else {
+        Color::black(0.04 + 0.03 * hover)
+    };
+    let (tile_top, tile_bottom, glyph) = if dark {
+        (Color::hex(0x5A5A5E), Color::hex(0x2C2C2E), Color::WHITE)
+    } else {
+        (Color::hex(0xEAEAEC), Color::hex(0xBEC0C4), Color::gray(0.28))
+    };
+    let text_color = ui.surface.text_color();
+    let label_st = TextStyle::new(13.5).weight(Weight::Semibold);
+    let label_layout = ui.layout_text(label, &label_st);
+    let caption_st = TextStyle::new(11.5);
+    let caption_layout = ui.layout_text(caption, &caption_st);
+    let mut p = ui.painter();
+    p.fill(r.rect, 10.0, fill);
+    let tile = Rect::from_center_size(
+        vec2(r.rect.min.x + 30.0, r.rect.center().y),
+        Vec2::splat(36.0),
+    );
+    p.gradient(tile, 8.0, tile_top, tile_bottom, vec2(0.0, 1.0));
+    p.icon(tile.center(), 17.0, icon, glyph);
+    p.text(
+        vec2(r.rect.min.x + 58.0, r.rect.center().y - label_layout.size.y - 2.0),
+        &label_layout,
+        text_color,
+    );
+    p.text(
+        vec2(r.rect.min.x + 58.0, r.rect.center().y + 2.0),
+        &caption_layout,
+        text_color.fade(0.6),
+    );
+    ui.focus_ring(id, r.rect, 10.0);
+    hit.clicked
+}
+
+/// The modal that turns a picked folder or file into a season or a movie. A
+/// series dropdown picks the destination: it starts on the series the add
+/// was opened from, or on a matching registered series name, and offers a
+/// new series otherwise. The buttons sit pinned to the bottom of the panel.
+fn add_sheet(
+    ctx: &mut Context,
+    area: Rect,
+    view: &LibraryView,
+    add: &mut AddSheet,
+    actions: &mut Vec<Action>,
+) {
+    // Analytic seed: title, caption, dropdown and optional name field, plus
+    // the footer zone. The two closures share the sheet through a cell.
+    let seed = if add.series.is_none() { 282.0 } else { 226.0 };
+    let add = std::cell::RefCell::new(add);
+    sheet::with_footer(
+        ctx,
+        area,
+        "library-add",
+        440.0,
+        seed,
+        |ui| {
+            let add = &mut *add.borrow_mut();
+            let st = TextStyle::new(16.0).weight(Weight::Bold);
+            ui.styled_text("Add to Library", st, ui.surface.text_color());
+            ui.space(2.0);
+            let kind_word = match add.kind {
+                EntryKind::Season => "Season folder",
+                EntryKind::Movie => "Movie file",
+            };
+            let folder =
+                ellipsize(ui.ctx, &add.folder, &TextStyle::new(12.0), 440.0 - 52.0);
+            ui.caption(&format!("{kind_word} \u{b7} {folder}"));
+            ui.space(14.0);
+            // Every control spans the sheet's width, so their edges line up.
+            let width = ui.available_width();
+            let mut options: Vec<String> =
+                view.series.iter().map(|series| series.name.clone()).collect();
+            options.push("New series\u{2026}".to_string());
+            let selected = add.series.as_ref().and_then(|id| {
+                view.series.iter().position(|series| &series.id == id)
+            });
+            let value = match &add.series {
+                Some(id) => view
+                    .series
+                    .iter()
+                    .find(|series| &series.id == id)
+                    .map(|series| series.name.clone())
+                    .unwrap_or_else(|| "Series".to_string()),
+                None => "New series\u{2026}".to_string(),
+            };
+            if let Some(pick) = dropdown::select(
+                ui,
+                Id::new("library-add.series"),
+                &value,
+                width,
+                &options,
+                selected.or_else(|| Some(options.len() - 1)),
+            ) {
+                add.series = if pick < view.series.len() {
+                    Some(view.series[pick].id.clone())
+                } else {
+                    None
+                };
+            }
+            if add.series.is_none() {
+                ui.space(8.0);
+                ui.add(TextEdit::new(&mut add.new_name).hint("Series name"));
+            }
+        },
+        |ui| {
+            let add = &*add.borrow();
+            ui.horizontal_right(|ui| {
+                if ui.button("Cancel").clicked() {
+                    actions.push(Action::CancelAdd);
+                }
+                ui.space(8.0);
+                if ui.prominent_button("Add to Library").clicked() {
+                    actions.push(Action::Add {
+                        series: add.series.clone(),
+                        new_name: add.new_name.clone(),
+                        kind: add.kind,
+                        path: add.folder.clone(),
+                    });
+                }
+            });
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_sheet_sizes_to_its_content() {
+        let mut ctx = Context::new();
+        let mut height = 0.0_f32;
+        for t in 0..8_i32 {
+            ctx.begin_frame(vec2(1200.0, 800.0), 1.0, t as f64 / 60.0, &[]);
+            let area = rect(0.0, 0.0, 1200.0, 800.0);
+            let mut add = AddSheet {
+                folder: r"C:\Shows\Frieren\Season 2".to_string(),
+                series: None,
+                new_name: "Frieren".to_string(),
+                kind: EntryKind::Season,
+            };
+            let mut actions = Vec::new();
+            add_sheet(&mut ctx, area, &LibraryView::default(), &mut add, &mut actions);
+            height = ctx.try_get(Id::new(("library-add", "content-height"))).unwrap_or(0.0);
+            ctx.end_frame();
+        }
+        assert!(
+            height > 120.0 && height < 320.0,
+            "the sheet should hug its content, measured {height}"
+        );
+    }
+}
+
+
+
+

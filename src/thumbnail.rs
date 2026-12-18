@@ -32,6 +32,9 @@ pub struct Thumbnailer {
     stream_index: usize,
     time_base: Rational,
     start_micros: i64,
+    duration_micros: Option<i64>,
+    /// Width extracted frames are scaled to; height follows the video.
+    preview_width: u32,
     decoder: ffmpeg::decoder::Video,
     scaler: Option<(Scaler, (format::Pixel, u32, u32))>,
     cache: std::collections::HashMap<i64, PreviewFrame>,
@@ -56,15 +59,35 @@ impl Thumbnailer {
             .and_then(|context| context.decoder().video())
             .map_err(|error| format!("decoder failed: {error}"))?;
         let start_micros = unsafe { (*input.as_ptr()).start_time }.max(0);
+        let duration_micros = match input.duration() {
+            duration if duration > 0 => Some(duration),
+            _ => None,
+        };
         Ok(Self {
             input,
             stream_index,
             time_base,
             start_micros,
+            duration_micros,
+            preview_width: PREVIEW_WIDTH,
             decoder,
             scaler: None,
             cache: std::collections::HashMap::new(),
         })
+    }
+
+    /// Extracts at a different width; library thumbnails use a wider one so
+    /// blown-up hero art stays crisp.
+    pub fn with_width(mut self, width: u32) -> Self {
+        self.preview_width = width.max(2);
+        self
+    }
+
+    /// The container duration in seconds, when known.
+    pub fn duration(&self) -> f64 {
+        self.duration_micros
+            .map(|micros| micros as f64 / 1_000_000.0)
+            .unwrap_or(0.0)
     }
 
     /// The frame at (or just after) `seconds`.
@@ -131,7 +154,7 @@ impl Thumbnailer {
             return Err("the frame's pixel format cannot be scaled".to_string());
         }
         let key = (frame.format(), frame.width(), frame.height());
-        let out_width = PREVIEW_WIDTH.min(frame.width().max(2)) & !1;
+        let out_width = (self.preview_width.min(frame.width().max(2))) & !1;
         let out_height = ((out_width as u64 * frame.height() as u64 / frame.width().max(1) as u64) as u32).max(2) & !1;
         if self.scaler.as_ref().map(|(_, cached)| *cached != key).unwrap_or(true) {
             let scaler = Scaler::get(

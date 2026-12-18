@@ -99,7 +99,7 @@ pub fn file_name(path: &str) -> String {
 }
 
 /// Compares names so that "Episode 2" sorts before "Episode 10".
-fn natural_cmp(a: &str, b: &str) -> Ordering {
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     fn chunks(text: &str) -> Vec<(bool, String)> {
         let mut out: Vec<(bool, String)> = Vec::new();
         for character in text.to_lowercase().chars() {

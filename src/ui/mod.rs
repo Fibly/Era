@@ -6,15 +6,21 @@
 
 use rust_glass::prelude::*;
 
+pub mod artwork;
 pub mod brand;
 pub mod compact;
+pub mod dropdown;
 pub mod empty_state;
 pub mod ghost_button;
 pub mod icons;
+pub mod library_page;
 pub mod pill;
 pub mod quick_menu;
 pub mod seek_preview;
 pub mod settings_window;
+pub mod sheet;
+pub mod skip_indicator;
+pub mod strip;
 pub mod subtitles;
 pub mod title_bar;
 pub mod toasts;

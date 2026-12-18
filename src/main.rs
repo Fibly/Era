@@ -5,6 +5,7 @@ mod app;
 mod audio_meter;
 mod formats;
 mod library;
+mod media_library;
 mod ui;
 mod player;
 mod settings;

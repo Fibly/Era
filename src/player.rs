@@ -74,6 +74,7 @@ pub fn build_engine() -> EngineWiring {
 
 /// Stops the engine when the window closes.
 pub fn shutdown(shared: &Shared) {
+    shared.library.flush();
     if let Ok(mut runtime) = shared.runtime.lock() {
         if let Err(error) = runtime.shutdown() {
             eprintln!("Media engine shutdown failed: {error}");
@@ -87,6 +88,7 @@ pub fn spawn_pumps(shared: Arc<Shared>) {
     spawn_time_pump(shared.clone());
     spawn_subtitle_pump(shared.clone());
     spawn_preview_worker(shared.clone());
+    crate::media_library::spawn_metadata_worker(shared.clone());
     audio_meter::start_monitor(shared.clone());
     updates::spawn_startup_check(shared);
 }
@@ -182,10 +184,17 @@ pub fn open_source(shared: &Shared, source: &str) -> Result<(), String> {
         // default subtitle track stays silent until the tracks are reloaded.
         // Still images have no subtitle or timeline, and the seek would race
         // the freshly decoded single frame out of the pipeline, so skip it.
+        // Registered library videos resume where they were left off instead
+        // of the beginning.
         if kind != MediaKind::Image {
+            let resume = shared.library.resume_seconds(source);
+            let target = resume.unwrap_or(0.0);
             runtime
-                .seek(MediaTime::from_micros(0), true)
+                .seek(MediaTime::from_micros((target.max(0.0) * 1_000_000.0) as i64), true)
                 .map_err(|error| format!("Could not seek: {error}"))?;
+            if let Some(resume) = resume {
+                shared.notify("Resumed", Some(crate::ui::format_time(resume)));
+            }
         }
     }
     shared.set_error(None);
@@ -703,6 +712,11 @@ pub fn apply_win11_chrome(shared: &Shared) {
 
 /// Keeps the corner rounding in step with the window state: square corners
 /// while maximized or fullscreen, rounded the rest of the time.
+/// Last time the corner preference was written, as unix millis; the
+/// preference is re-applied periodically in case DWM drops it (the rounding
+/// has been observed to lapse until the window moves).
+static LAST_CORNER_APPLY: Mutex<u128> = Mutex::new(0);
+
 pub fn sync_window_chrome(shared: &Shared) {
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
@@ -713,8 +727,22 @@ pub fn sync_window_chrome(shared: &Shared) {
     }
     let floating = !is_zoomed(shared) && !crate::window_frame::fullscreen_layout();
     let want = if floating { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
-    if CORNER_PREF.load(Ordering::Acquire) == want.0 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let unchanged = CORNER_PREF.load(Ordering::Acquire) == want.0;
+    let recently_applied = {
+        let Ok(last) = LAST_CORNER_APPLY.lock() else {
+            return;
+        };
+        now - *last < 2_000
+    };
+    if unchanged && recently_applied {
         return;
+    }
+    if let Ok(mut last) = LAST_CORNER_APPLY.lock() {
+        *last = now;
     }
     unsafe {
         let _ = DwmSetWindowAttribute(
@@ -817,54 +845,59 @@ fn lead_common<'a>(list: &[&'a str], common: &[&'a str]) -> Vec<&'a str> {
     ordered
 }
 
+/// A file dialog pre-filtered to the media the engine can play, with the
+/// everyday formats leading each filter.
+pub fn media_file_dialog(title: &str) -> rfd::FileDialog {
+    const PREFERRED: &[&str] = &[
+        "mp4", "mkv", "m4v", "mov", "webm", "avi", "flv", "wmv", "asf", "mpg", "mpeg", "m2ts",
+        "mts", "ts", "vob", "ogv", "3gp", "3g2", "rm", "rmvb", "divx", "mxf", "nut", "gif",
+    ];
+    let supported = formats::media_extensions();
+    let mut ordered: Vec<&str> = Vec::with_capacity(supported.len());
+    for extension in PREFERRED {
+        if supported
+            .binary_search_by(|candidate| candidate.as_str().cmp(*extension))
+            .is_ok()
+        {
+            ordered.push(extension);
+        }
+    }
+    for extension in supported {
+        if !PREFERRED.contains(&extension.as_str()) {
+            ordered.push(extension.as_str());
+        }
+    }
+    let mut video_list: Vec<&str> = Vec::new();
+    let mut audio: Vec<&str> = Vec::new();
+    let mut images: Vec<&str> = Vec::new();
+    for extension in &ordered {
+        if formats::is_audio_extension(extension) {
+            audio.push(extension);
+        } else if formats::is_image_extension(extension) {
+            images.push(extension);
+        } else {
+            video_list.push(extension);
+        }
+    }
+    let video_list = lead_common(&video_list, formats::COMMON_VIDEO_EXTENSIONS);
+    let audio = lead_common(&audio, formats::COMMON_AUDIO_EXTENSIONS);
+    let images = lead_common(&images, formats::COMMON_IMAGE_EXTENSIONS);
+
+    let mut dialog = rfd::FileDialog::new().set_title(title);
+    dialog = dialog.add_filter("All Media", &ordered);
+    for (name, list) in [("Video", video_list), ("Audio", audio), ("Photos", images)] {
+        if !list.is_empty() {
+            dialog = dialog.add_filter(name, &list);
+        }
+    }
+    dialog.add_filter("All Files", &["*"])
+}
+
 /// Opens the file picker and plays the picked file. The dialog runs on its
 /// own thread so the UI keeps drawing.
 pub fn pick_video(shared: Arc<Shared>) {
     std::thread::spawn(move || {
-        const PREFERRED: &[&str] = &[
-            "mp4", "mkv", "m4v", "mov", "webm", "avi", "flv", "wmv", "asf", "mpg", "mpeg", "m2ts",
-            "mts", "ts", "vob", "ogv", "3gp", "3g2", "rm", "rmvb", "divx", "mxf", "nut", "gif",
-        ];
-        let supported = formats::media_extensions();
-        let mut ordered: Vec<&str> = Vec::with_capacity(supported.len());
-        for extension in PREFERRED {
-            if supported
-                .binary_search_by(|candidate| candidate.as_str().cmp(*extension))
-                .is_ok()
-            {
-                ordered.push(extension);
-            }
-        }
-        for extension in supported {
-            if !PREFERRED.contains(&extension.as_str()) {
-                ordered.push(extension.as_str());
-            }
-        }
-        let mut video_list: Vec<&str> = Vec::new();
-        let mut audio: Vec<&str> = Vec::new();
-        let mut images: Vec<&str> = Vec::new();
-        for extension in &ordered {
-            if formats::is_audio_extension(extension) {
-                audio.push(extension);
-            } else if formats::is_image_extension(extension) {
-                images.push(extension);
-            } else {
-                video_list.push(extension);
-            }
-        }
-        let video_list = lead_common(&video_list, formats::COMMON_VIDEO_EXTENSIONS);
-        let audio = lead_common(&audio, formats::COMMON_AUDIO_EXTENSIONS);
-        let images = lead_common(&images, formats::COMMON_IMAGE_EXTENSIONS);
-
-        let mut dialog = rfd::FileDialog::new().set_title("Open media");
-        dialog = dialog.add_filter("All Media", &ordered);
-        for (name, list) in [("Video", video_list), ("Audio", audio), ("Photos", images)] {
-            if !list.is_empty() {
-                dialog = dialog.add_filter(name, &list);
-            }
-        }
-        dialog = dialog.add_filter("All Files", &["*"]);
-        if let Some(path) = dialog.pick_file() {
+        if let Some(path) = media_file_dialog("Open media").pick_file() {
             let _ = open_source(&shared, &path.to_string_lossy());
         }
     });
@@ -1017,13 +1050,16 @@ fn spawn_time_pump(shared: Arc<Shared>) {
                 // the previous file — its duration must not flash on the new
                 // source's timeline.
                 let current = shared.current_source();
-                let time = runtime
-                    .media_info()
-                    .filter(|info| info.source_uri == current)
-                    .map(|info| PlayerTime {
-                        position: runtime.position().as_micros() as f64 / 1_000_000.0,
-                        duration: info.duration_micros.unwrap_or(0) as f64 / 1_000_000.0,
-                    });
+                let probe = runtime.media_info().filter(|info| info.source_uri == current);
+                let time = probe.as_ref().map(|info| PlayerTime {
+                    position: runtime.position().as_micros() as f64 / 1_000_000.0,
+                    duration: info.duration_micros.unwrap_or(0) as f64 / 1_000_000.0,
+                });
+                // Registered library videos keep their resume position in the
+                // central store; everything else is ignored there.
+                if let (Some(info), Some(time)) = (probe.as_ref(), time.as_ref()) {
+                    shared.library.record_progress(&info.source_uri, time.position, time.duration);
+                }
                 // After demuxer EOF, a clock that stops advancing means
                 // playback has drained to the end.
                 if let Some(time) = &time {

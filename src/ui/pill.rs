@@ -29,6 +29,12 @@ pub struct PillState {
     pub muted: bool,
     pub volume_hover: bool,
     pub volume_active: bool,
+    /// The drag's starting value and pointer x, so the volume follows the
+    /// pointer's movement instead of the slider's animated geometry.
+    pub volume_drag: Option<(f32, f32)>,
+    /// The most recent value set by the drag, persisted on release even if
+    /// the pointer has already left the window.
+    pub volume_last: f32,
     pub timeline_focused: bool,
     /// True while the pointer hovers the timeline, so the seek preview shows.
     pub preview_active: bool,
@@ -197,8 +203,8 @@ fn media_controls(
     ui.horizontal(|ui| {
         // Transport.
         ui.add_enabled(has_source, |ui| {
-            if ghost_button::show(ui, Icon::Backward, "Back 10 seconds").clicked() {
-                let _ = player::seek_relative(shared, -10_000_000, None);
+            if ghost_button::show(ui, Icon::Backward, "Previous video").clicked() {
+                player::advance_playlist(shared.clone(), -1);
             }
         });
         ui.add_enabled(has_source, |ui| {
@@ -208,8 +214,8 @@ fn media_controls(
             }
         });
         ui.add_enabled(has_source, |ui| {
-            if ghost_button::show(ui, Icon::Forward, "Forward 10 seconds").clicked() {
-                let _ = player::seek_relative(shared, 10_000_000, None);
+            if ghost_button::show(ui, Icon::Forward, "Next video").clicked() {
+                player::advance_playlist(shared.clone(), 1);
             }
         });
 
@@ -292,12 +298,29 @@ fn media_controls(
             let mut value = if muted { 0.0 } else { volume };
             let was = value;
             let was_active = state.volume_active;
-            if response.held && let Some(pointer) = response.pointer {
+            // The value tracks the pointer's movement from where the drag
+            // began, scaled by the fully expanded width. Mapping against the
+            // rect itself would make the value slide while the slider is
+            // still expanding under a still pointer.
+            if response.pressed && let Some(pointer) = response.pointer {
+                state.volume_drag = Some((value, pointer.x));
+                state.volume_last = value;
                 state.volume_active = true;
-                value = ((pointer.x - rect.min.x) / rect.width().max(1.0)).clamp(0.0, 1.0);
+            }
+            // Read the pointer on the release frame too: the persisted value
+            // must be the dragged one, not the pre-drag setting.
+            if (response.held || response.released)
+                && let (Some((start_value, start_x)), Some(pointer)) =
+                    (state.volume_drag, response.pointer)
+            {
+                value = (start_value + (pointer.x - start_x) / VOLUME_EXPANDED).clamp(0.0, 1.0);
+                state.volume_last = value;
+            } else if response.released && state.volume_active {
+                value = state.volume_last;
             }
             if response.released {
                 state.volume_active = false;
+                state.volume_drag = None;
             }
             if width > 0.5 {
                 draw_volume_track(ui, rect, value);

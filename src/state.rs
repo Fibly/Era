@@ -176,6 +176,10 @@ pub struct Shared {
     pub settings: SettingsStore,
     pub profiles: crate::library::ProfileStore,
     pub playlist: Mutex<crate::library::Playlist>,
+    /// Registered series with per-file metadata and resume positions.
+    pub library: crate::media_library::LibraryStore,
+    /// True while the library page covers the player.
+    pub library_open: AtomicBool,
     pub preview: PreviewChannel,
     pub update: Mutex<Option<UpdateStatus>>,
     /// Progress of an in-flight in-app update install.
@@ -228,6 +232,8 @@ impl Shared {
             settings,
             profiles: crate::library::ProfileStore::load(data_dir.as_deref()),
             playlist: Mutex::new(crate::library::Playlist::default()),
+            library: crate::media_library::LibraryStore::load(data_dir.as_deref()),
+            library_open: AtomicBool::new(false),
             preview: PreviewChannel::default(),
             update: Mutex::new(None),
             update_state: Mutex::new(InstallState::Idle),

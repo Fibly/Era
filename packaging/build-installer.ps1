@@ -8,6 +8,11 @@
     DEPLOY_DIR). Run deploy\scripts\setup-signing.ps1 once for signing
     materials; signing and the updater manifest are optional steps.
 
+.PARAMETER Portable
+    Builds a "portable" installer that does not include Windows package
+    identity. This avoids all certificate trust changes but disables features
+    like Graphics Capture.
+
 .PARAMETER Sign
     Signs the installer exe with the code-signing certificate in the current
     user's certificate store. Requires a prior setup-signing run.
@@ -25,6 +30,7 @@
     powershell -File packaging\build-installer.ps1 -Sign -Manifest
 #>
 param(
+    [switch]$Portable,
     [switch]$Sign,
     [switch]$Manifest,
     [switch]$Publish,
@@ -47,7 +53,12 @@ if ($cargoToml -notmatch '(?m)^\s*version\s*=\s*"([^"]+)"') { throw "Could not r
 $version = $Matches[1]
 $outDir = Join-Path $PSScriptRoot "dist"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-$setupExe = Join-Path $outDir "$($cfg.appName)_$version`_x64-setup.exe"
+
+if ($Portable) {
+    Write-Host "==> Portable build: identity features disabled" -ForegroundColor Yellow
+}
+$setupSuffix = if ($Portable) { "portable-setup" } else { "setup" }
+$setupExe = Join-Path $outDir "$($cfg.appName)_$version`_x64-$setupSuffix.exe"
 
 Write-Host "==> 1/5 Building Era $version" -ForegroundColor Cyan
 Push-Location $root
@@ -75,6 +86,10 @@ if ($ffmpegDlls.Count -eq 0) { throw "No FFmpeg DLLs found in $ffmpegBin." }
 $resolved = Get-Content $config -Raw | ConvertFrom-Json
 foreach ($dll in $ffmpegDlls) {
     $resolved.payload += [pscustomobject]@{ path = $dll.FullName; name = $dll.Name }
+}
+if ($Portable) {
+    $resolved.msixPath = ""
+    $resolved.certPath = ""
 }
 $config = Join-Path $PSScriptRoot ".app-pack.resolved.json"
 # Write without a BOM: deploy's build.rs parses this with serde_json, which

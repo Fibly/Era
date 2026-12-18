@@ -137,6 +137,33 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
     if open.clicked {
         player::pick_video(shared.clone());
     }
+
+    // Library button beside it: same full-height icon button, toggling the
+    // library page.
+    let library_rect = Rect::from_min_size(
+        vec2(open_rect.max.x + 2.0, full.min.y),
+        vec2(40.0, HEIGHT),
+    );
+    let library_id = ui.id.with("library");
+    let library = ui.interact(library_id, library_rect, Sense::Click);
+    if let Some(node) = ui.access(library_id, rust_glass::accessibility::Role::Button, library_rect) {
+        node.label("Library");
+    }
+    let library_open = shared.library_open.load(std::sync::atomic::Ordering::Acquire);
+    if library.hovered || library_open {
+        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+        let fill = if library_open {
+            ui.surface.fill_color().fade(1.2)
+        } else {
+            hover_fill
+        };
+        ui.painter().fill(library_rect, 0.0, fill);
+    }
+    ui.painter().icon(library_rect.center(), 15.0, Icon::Grid, glyph);
+    if library.clicked {
+        shared.library_open.store(!library_open, std::sync::atomic::Ordering::Release);
+        shared.wake();
+    }
 }
 
 /// A caption control in the title bar, with the system hover and pressed
