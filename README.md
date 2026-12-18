@@ -35,7 +35,7 @@ seeking, and live-tunable glass appearance.
   motion, and increased contrast map directly onto the rust-glass theme and
   persist in settings.
 - **Settings window** — a sidebar-driven overlay covering Playback,
-  Audio & Subtitles, Subtitle Style, Appearance, Image Sequences, and Updates.
+  Audio & Subtitles, Subtitle Style, Appearance, Image Sequences, Default Player, and Updates.
 - **Dynamic fullscreen** — hide the title bar while keeping the window at its
   current size and position, so the picture fills the space the frame used;
   or true borderless fullscreen.
@@ -99,6 +99,14 @@ saves a square copy of the icon in its app data folder. Reset restores the
 built-in mark. The title bar, empty state and running window use this icon.
 Installed shortcuts and the executable keep their original icon. Bright
 accents are darkened on controls to keep white labels readable.
+
+## Default player
+
+In **Settings → Default Player**, search for file types or browse the
+categories, select extensions and choose **Open Windows Settings**. Confirm
+each association in Windows. Era registers the current executable for
+those formats under your account. Install or move it to its permanent
+location first.
 
 ## Building
 

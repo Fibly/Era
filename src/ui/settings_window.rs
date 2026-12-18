@@ -1,6 +1,7 @@
 //! The settings overlay: a glass panel with a macOS-style sidebar of icon
 //! tiles and scrolling panes (Playback, Audio & Subtitles, Subtitle Style,
-//! Appearance, Image Sequences, Updates) grouped in cards with headers above them.
+//! Appearance, Image Sequences, Default Player, Updates) grouped in cards
+//! with headers above them.
 
 use crate::player;
 use crate::state::Shared;
@@ -9,7 +10,10 @@ use rust_glass::accessibility::Role;
 use rust_glass::prelude::*;
 use std::sync::Arc;
 
+mod default_player;
 mod sequences;
+pub use default_player::DefaultPlayer;
+pub const DEFAULT_PLAYER: usize = 5;
 
 #[derive(Default)]
 pub struct SequencePanel {
@@ -55,7 +59,7 @@ const SIDEBAR_WIDTH: f32 = 200.0;
 
 /// Draws the settings overlay when `open`; clicking outside closes it.
 pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, open: &mut bool, pane: &mut usize,
-    panel: &mut SequencePanel, preferences: &mut Preferences) {
+    panel: &mut SequencePanel, preferences: &mut Preferences, defaults: &mut DefaultPlayer) {
     // Scrim catches clicks outside the panel and closes the window.
     let scrim = ctx.layer(Id::new("settings-scrim"), Order::Window);
     ctx.painter(scrim, Rect::EVERYTHING)
@@ -114,6 +118,7 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, open: &mut bo
             (Icon::Palette, "Subtitle Style"),
             (Icon::Layers, "Appearance"),
             (Icon::Photo, "Image Sequences"),
+            (Icon::Play, "Default Player"),
             (Icon::Download, "Updates"),
         ];
         ui.in_rect("sidebar", sidebar, |ui| {
@@ -131,7 +136,8 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, open: &mut bo
                 vec2(content.width() - 100.0, 32.0),
             );
             let st = TextStyle::new(19.0).weight(Weight::Bold);
-            let layout = ui.layout_text(pane_names[*pane].1, &st);
+            let title = if *pane == DEFAULT_PLAYER { "Set as default media player" } else { pane_names[*pane].1 };
+            let layout = ui.layout_text(title, &st);
             let color = ui.surface.text_color();
             ui.painter().text(heading.min, &layout, color);
             let body = Rect::from_min_size(
@@ -139,6 +145,10 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, open: &mut bo
                 vec2(content.width() - 48.0, content.height() - heading_h - 16.0),
             );
             ui.in_rect(("pane", *pane), body, |ui| {
+                if *pane == DEFAULT_PLAYER {
+                    defaults.draw(ui);
+                    return;
+                }
                 ScrollArea::new().id("settings-scroll").show(ui, |ui| match *pane {
                     0 => playback_pane(ui, &shared),
                     1 => tracks_pane(ui, &shared),
@@ -151,6 +161,11 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, open: &mut bo
         });
         // Close button above everything in the panel.
         let close = ui.interact(ui.make_id("settings-close"), close_hit, Sense::Click);
+        ui.ctx.focusable(close.id);
+        if let Some(node) = ui.access(close.id, Role::Button, close_hit) {
+            node.label("Close settings");
+        }
+        ui.focus_ring(close.id, close_hit, Corner::Capsule);
         if close.hovered {
             let fill = ui.surface.fill_color().fade(1.4);
             ui.painter().fill(close_hit, Corner::Capsule, fill);
@@ -205,6 +220,10 @@ fn sidebar_nav(ui: &mut Ui, selected: &mut usize, items: &[(Icon, &str)]) {
     }
 }
 
+fn card_fill(dark: bool) -> Color {
+    if dark { Color::gray(0.13).alpha(0.88) } else { Color::white(0.86) }
+}
+
 /// A macOS-style group: a bold header above a tight rounded card.
 fn group(ui: &mut Ui, title: &str, f: impl FnOnce(&mut Ui)) {
     let st = TextStyle::new(13.0).weight(Weight::Semibold);
@@ -221,8 +240,7 @@ fn group(ui: &mut Ui, title: &str, f: impl FnOnce(&mut Ui)) {
     let w = ui.available_width();
     let start = ui.cursor + vec2(0.0, ui.spacing);
     let h = prev.map_or(80.0, |h| h.0);
-    let fill =
-        if ui.surface.darkness() > 0.5 { Color::gray(0.13).alpha(0.88) } else { Color::white(0.86) };
+    let fill = card_fill(ui.surface.darkness() > 0.5);
     ui.painter().fill(Rect::from_min_size(start, vec2(w, h)), 10.0, fill);
     let inner = Rect::from_min_size(
         start + vec2(16.0, 12.0),
