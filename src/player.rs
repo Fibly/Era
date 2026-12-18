@@ -75,6 +75,18 @@ pub fn build_engine() -> EngineWiring {
 /// Overlap the engine's orderly shutdown with the window and GPU teardown.
 /// Both the caption button and Alt+F4 can initiate this, but only once.
 pub fn begin_shutdown(shared: &Arc<Shared>) {
+    // Stop accepting file handoffs before the window disappears. The GPU
+    // driver can take hundreds of milliseconds to release a swapchain.
+    if let Some(watcher) = shared.watcher.lock().ok().and_then(|mut slot| slot.take()) {
+        watcher.stop();
+    }
+    let hwnd = shared.hwnd();
+    if hwnd != 0 {
+        use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+        unsafe {
+            let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
+        }
+    }
     if let Ok(mut task) = shared.shutdown.lock() && task.is_none() {
         let worker = shared.clone();
         *task = std::thread::Builder::new().name("era-shutdown".into())

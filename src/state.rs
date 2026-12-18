@@ -149,6 +149,7 @@ impl PreviewChannel {
 /// Everything the UI and the background threads share.
 pub struct Shared {
     pub runtime: Mutex<EngineRuntime>,
+    pub watcher: Mutex<Option<crate::instance::Watcher>>,
     pub shutdown: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Newest decoded frame from the engine, consumed by the conversion
     /// thread.
@@ -214,6 +215,7 @@ impl Shared {
         let loaded = settings.get();
         Self {
             runtime: Mutex::new(wiring.runtime),
+            watcher: Mutex::new(None),
             shutdown: Mutex::new(None),
             slot: wiring.slot,
             frame_wake: wiring.frame_wake,
