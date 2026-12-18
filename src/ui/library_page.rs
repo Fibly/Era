@@ -334,9 +334,7 @@ fn series_menu(
     menu_id: Id,
     actions: &mut Vec<Action>,
 ) {
-    if !ui.ctx.popup_open(menu_id) {
-        return;
-    }
+    // The popup also owns its closing animation.
     let menu: MenuState = ui.ctx.get(menu_id.with("state"));
     let anchor = Rect::from_min_size(menu.pos, vec2(1.0, 1.0));
     popup(ui.ctx, menu_id, anchor, 220.0, |ui| {

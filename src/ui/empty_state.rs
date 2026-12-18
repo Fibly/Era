@@ -15,7 +15,11 @@ const STACK_GAP: f32 = 12.0;
 pub fn draw(ctx: &mut Context, area: Rect, shared: &Arc<Shared>) {
     let id = Id::new("empty-state");
     let layer = ctx.layer(id, Order::Content);
-    let presence = ctx.animate_bool(id.with("presence"), true, Tuning::SMOOTH);
+    let motion = id.with("presence");
+    if ctx.try_get::<Spring>(motion).is_none() {
+        ctx.set(motion, Spring::new(0.0));
+    }
+    let presence = ctx.animate_bool(motion, true, Tuning::SMOOTH).clamp(0.0, 1.0);
     if presence <= 0.002 {
         return;
     }
@@ -35,8 +39,9 @@ pub fn draw(ctx: &mut Context, area: Rect, shared: &Arc<Shared>) {
     let stack_h = layout.size.y + STACK_GAP + button_h;
     let row_h = stack_h.max(LOGO_HEIGHT);
     let row_w = (area.width() - 64.0).min(ROW_WIDTH).max(0.0);
+    let offset = if ui.ctx.theme.reduce_motion { 0.0 } else { (1.0 - presence) * 10.0 };
     let row = Rect::from_center_size(
-        area.center() + vec2(0.0, (1.0 - presence) * 10.0),
+        area.center() + vec2(0.0, offset),
         vec2(row_w, row_h),
     );
     let logo_rect = Rect::from_min_size(

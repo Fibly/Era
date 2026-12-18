@@ -41,16 +41,15 @@ pub fn select(
         ui.ctx.toggle_popup(id);
     }
     let mut chosen = None;
-    if ui.ctx.popup_open(id) {
-        popup(ui.ctx, id, r.rect, width.max(300.0), |ui| {
-            for (index, option) in options.iter().enumerate() {
-                if row(ui, option, selected == Some(index)) {
-                    chosen = Some(index);
-                    ui.ctx.set_popup(id, false);
-                }
+    ui.focus_ring(r.id, r.rect, 8.0);
+    popup(ui.ctx, id, r.rect, width.max(300.0), |ui| {
+        for (index, option) in options.iter().enumerate() {
+            if row(ui, option, selected == Some(index)) {
+                chosen = Some(index);
+                ui.ctx.set_popup(id, false);
             }
-        });
-    }
+        }
+    });
     chosen
 }
 
