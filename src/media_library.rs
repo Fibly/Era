@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// How a folder added to a series behaves.
@@ -611,11 +611,16 @@ impl LibraryStore {
     }
 
     /// The next file that needs a probe.
-    pub fn next_probe(&self) -> Option<ProbeTask> {
+    fn next_probe(&self, attempts: &HashMap<String, (u8, Instant)>) -> Option<ProbeTask> {
         let state = self.state.lock().ok()?;
         for series in &state.series {
             for entry in &series.entries {
                 for item in &entry.items {
+                    if let Some((count, last)) = attempts.get(&item.path)
+                        && (*count >= 4 || last.elapsed() < PROBE_RETRY)
+                    {
+                        continue;
+                    }
                     let mtime = file_mtime(&item.path);
                     let thumb_current = match (&item.thumb, mtime) {
                         (Some(thumb), Some(mtime)) => {
@@ -939,10 +944,10 @@ fn fresh_id() -> String {
     format!("{}-{:04}", nanos, COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
-/// Extracts metadata and a thumbnail for every registered file, one at a
-/// time, on its own thread. Each file gets one attempt per session: videos
-/// without a decodable frame keep their metadata and retry next launch, so a
-/// stubborn file can never starve the rest of the queue.
+const PROBE_RETRY: Duration = Duration::from_secs(30);
+
+/// Extract metadata and thumbnails one file at a time. A failed file
+/// cools down independently so it cannot block the rest of the library.
 pub fn spawn_metadata_worker(shared: std::sync::Arc<crate::state::Shared>) {
     use ffmpeg_next as ffmpeg;
     std::thread::spawn(move || {
@@ -950,20 +955,25 @@ pub fn spawn_metadata_worker(shared: std::sync::Arc<crate::state::Shared>) {
         // Failed files are retried on a cooldown a few times per session
         // before being left for the next launch, so a transiently busy or
         // slow file still gets its art without stalling the queue.
-        let mut attempts: HashMap<String, (u8, std::time::Instant)> = HashMap::new();
+        let mut attempts = HashMap::new();
+        let mut idle: Option<(u64, Instant)> = None;
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(400));
-            let Some(task) = shared.library.next_probe() else {
-                continue;
-            };
-            let entry = attempts
-                .entry(task.path.clone())
-                .or_insert((0, std::time::Instant::now() - std::time::Duration::from_secs(60)));
-            let (count, last) = *entry;
-            if count >= 4 || last.elapsed() < std::time::Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(400));
+            // Check the in-memory version frequently, but don't stat every
+            // video and thumbnail on disk each tick once the queue is empty.
+            let version = shared.library.version();
+            if let Some((seen, since)) = idle
+                && seen == version && since.elapsed() < PROBE_RETRY
+            {
                 continue;
             }
-            *entry = (count + 1, std::time::Instant::now());
+            let Some(task) = shared.library.next_probe(&attempts) else {
+                idle = Some((version, Instant::now()));
+                continue;
+            };
+            idle = None;
+            let attempt = attempts.entry(task.path.clone()).or_insert((0, Instant::now()));
+            *attempt = (attempt.0 + 1, Instant::now());
             let mtime = task.mtime;
             // The metadata pass opens the container alone, so a file the
             // video decoder cannot handle still contributes its title and
@@ -1171,6 +1181,23 @@ mod tests {
         assert_eq!(infer_series_name(r"C:\Media\Shows & movies\Film 2023"), "Film 2023");
         assert_eq!(infer_series_name(r"C:\Media\TV\Show"), "Show");
         assert_eq!(infer_series_name(r"C:\Media\Movies\Heat"), "Heat");
+    }
+
+    #[test]
+    fn probe_cooldown_does_not_block_other_files() {
+        let store = LibraryStore::load(None);
+        let dir = temp_dir("probe");
+        let first = touch(&dir, "Ep 1.mkv");
+        let second = touch(&dir, "Ep 2.mkv");
+        store.add_folder(&SeriesTarget::New("Show".into()), EntryKind::Season, dir.to_str().unwrap())
+            .unwrap();
+        let mut attempts = HashMap::from([(first.clone(), (1, Instant::now()))]);
+        assert_eq!(store.next_probe(&attempts).unwrap().path, second);
+        attempts.insert(second, (4, Instant::now() - PROBE_RETRY));
+        assert!(store.next_probe(&attempts).is_none());
+        attempts.insert(first.clone(), (1, Instant::now() - PROBE_RETRY));
+        assert_eq!(store.next_probe(&attempts).unwrap().path, first);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,15 +1,13 @@
 //! Converts engine video frames into RGBA textures for the rust-glass UI.
 //!
 //! The engine hands the newest decoded frame to a [`LatestFrameSlot`]; this
-//! thread converts it with the engine's own YUV→RGBA converter (HDR tone
-//! mapping and sample-aspect-ratio letterboxing included) and publishes it to
+//! thread requests owned RGBA pixels from the engine and publishes them to
 //! the shared inbox. The UI uploads it as an image texture, so glass controls
 //! bend and blur the actual picture behind them.
 
 use crate::state::{Shared, VideoFrame};
 use media_playback_engine::renderer::convert::{ChannelOrder, RgbaConfig, RgbaConverter};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
 use windows::Win32::{
     Foundation::{HWND, RECT},
     UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsZoomed, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER},
@@ -33,16 +31,15 @@ impl FrameWake {
         self.ready.notify_one();
     }
 
-    fn wait(&self) -> bool {
+    fn wait(&self) {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         while !*pending {
             pending = self
                 .ready
-                .wait_timeout(pending, Duration::from_millis(500))
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
+                .wait(pending)
+                .unwrap_or_else(PoisonError::into_inner);
         }
-        std::mem::take(&mut *pending)
+        *pending = false;
     }
 }
 
@@ -59,7 +56,9 @@ fn run(shared: &Shared) {
     let mut cleared_for_audio = false;
 
     loop {
-        if !shared.frame_wake.wait() {
+        shared.frame_wake.wait();
+        // Let Photon replace the pending frame while the library covers it.
+        if shared.library_open.load(std::sync::atomic::Ordering::Acquire) {
             continue;
         }
         // Only the newest frame matters; older ones are dropped.
@@ -89,11 +88,7 @@ fn run(shared: &Shared) {
         let out_height = (out_width * display_height / display_width).round().max(1.0);
         let (out_width, out_height) = (out_width as u32, out_height as u32);
 
-        let rebuilt = converter
-            .as_ref()
-            .map(|c| c.size() != (out_width, out_height))
-            .unwrap_or(true);
-        if rebuilt {
+        if converter.as_ref().is_none_or(|c| c.size() != (out_width, out_height)) {
             converter = RgbaConverter::new(RgbaConfig {
                 width: out_width,
                 height: out_height,
@@ -102,21 +97,19 @@ fn run(shared: &Shared) {
             })
             .ok();
         }
-        let Some(converter) = converter.as_mut() else {
-            continue;
-        };
-        match converter.convert(&frame) {
-            Ok(rgba) => {
-                if generation != shared.sequence.generation() || shared.sequence.active() {
-                    continue;
-                }
-                let frame = VideoFrame { rgba: rgba.to_vec(), width: out_width, height: out_height };
-                shared.video.push(frame, &|| shared.wake());
-            }
+        let Some(converter) = converter.as_mut() else { continue };
+        let rgba = match converter.convert_owned(&frame) {
+            Ok(rgba) => rgba,
             Err(error) => {
                 shared.set_error(Some(format!("Could not convert a video frame: {error}")));
+                continue;
             }
+        };
+        if generation != shared.sequence.generation() || shared.sequence.active() {
+            continue;
         }
+        let frame = VideoFrame { rgba, width: out_width, height: out_height };
+        shared.video.push(frame, &|| shared.wake());
 
         // The window follows the video's aspect once per size change.
         let size = (display_width, display_height);

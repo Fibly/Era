@@ -1,7 +1,7 @@
 //! The video layer: swaps engine frames into an uploaded texture and draws
 //! them letterboxed into the video area, so glass bends the real picture.
 
-use crate::state::VideoInbox;
+use crate::state::{VideoInbox, VideoUpdate};
 use rust_glass::paint::Painter;
 use rust_glass::prelude::*;
 
@@ -9,7 +9,6 @@ use rust_glass::prelude::*;
 #[derive(Default)]
 pub struct VideoLayer {
     image: Option<ImageId>,
-    seq: u64,
     /// Texture size in pixels; decides the letterboxed draw rect.
     size: Vec2,
 }
@@ -18,13 +17,9 @@ impl VideoLayer {
     /// Uploads the newest frame from `inbox`, replacing the old texture.
     /// Returns `true` when a new texture arrived.
     pub fn sync(&mut self, ctx: &mut Context, inbox: &VideoInbox) -> bool {
-        let (frame, seq) = inbox.take();
-        if seq == self.seq {
-            return false;
-        }
-        self.seq = seq;
-        match frame {
-            Some(frame) => {
+        match inbox.take() {
+            None => false,
+            Some(VideoUpdate::Show(frame)) => {
                 let id = ctx.add_image(frame.width, frame.height, frame.rgba);
                 if let Some(old) = self.image.take() {
                     ctx.remove_image(old);
@@ -33,7 +28,7 @@ impl VideoLayer {
                 self.size = vec2(frame.width.max(1) as f32, frame.height.max(1) as f32);
                 true
             }
-            None => {
+            Some(VideoUpdate::Clear) => {
                 // Frames are dropped while audio plays; clear the picture.
                 if let Some(old) = self.image.take() {
                     ctx.remove_image(old);

@@ -108,8 +108,8 @@ pub fn settings_menu(ctx: &mut Context, shared: &Arc<Shared>, anchor: Rect, open
 
 /// The track picker popup, anchored to the language button.
 pub fn language_menu(ctx: &mut Context, shared: &Arc<Shared>, anchor: Rect) {
-    let tracks = player::track_list(shared);
     rust_glass::widgets::popup::popup(ctx, quick_language_id(), anchor, 290.0, |ui| {
+        let tracks = player::track_list(shared);
         ui.padded(vec2(12.0, 4.0), |ui| {
             ui.caption("Audio");
             if tracks.audio.is_empty() {

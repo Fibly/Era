@@ -9,7 +9,7 @@ use crate::updates::{InstallState, UpdateStatus};
 use media_playback_engine::engine::EngineRuntime;
 use rust_glass::Waker;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 pub type MediaKind = crate::formats::MediaKind;
 
@@ -36,36 +36,36 @@ pub struct VideoFrame {
     pub height: u32,
 }
 
-/// Hand-off point for converted video frames.
+/// Keep the update and the picture under one lock. An empty inbox means
+/// "no change", which is different from an explicit request to clear it.
+pub enum VideoUpdate {
+    Show(VideoFrame),
+    Clear,
+}
+
 #[derive(Default)]
 pub struct VideoInbox {
-    slot: Mutex<Option<VideoFrame>>,
-    seq: AtomicU64,
+    slot: Mutex<Option<VideoUpdate>>,
 }
 
 impl VideoInbox {
     pub fn push(&self, frame: VideoFrame, wake: &dyn Fn()) {
-        if let Ok(mut slot) = self.slot.lock() {
-            *slot = Some(frame);
-        }
-        self.seq.fetch_add(1, Ordering::Release);
-        wake();
+        self.publish(VideoUpdate::Show(frame), wake);
     }
 
-    /// Signals that no frame should be shown (audio playback), so the UI
-    /// drops the previous picture.
     pub fn clear(&self, wake: &dyn Fn()) {
+        self.publish(VideoUpdate::Clear, wake);
+    }
+
+    fn publish(&self, update: VideoUpdate, wake: &dyn Fn()) {
         if let Ok(mut slot) = self.slot.lock() {
-            *slot = None;
+            *slot = Some(update);
         }
-        self.seq.fetch_add(1, Ordering::Release);
         wake();
     }
 
-    /// Takes the newest frame along with its sequence number.
-    pub fn take(&self) -> (Option<VideoFrame>, u64) {
-        let frame = self.slot.lock().ok().and_then(|mut slot| slot.take());
-        (frame, self.seq.load(Ordering::Acquire))
+    pub fn take(&self) -> Option<VideoUpdate> {
+        self.slot.lock().ok()?.take()
     }
 }
 
@@ -102,46 +102,60 @@ pub struct PreviewFrame {
     pub height: u32,
 }
 
-/// Requests scrubber-hover thumbnails and hands back the newest decode.
+/// One latest request. Keep the target while decoding so a stationary
+/// pointer doesn't queue the same thumbnail every time the UI draws.
+#[derive(Default)]
+struct PreviewState {
+    target: Option<(String, f64)>,
+    pending: bool,
+    result: Option<PreviewFrame>,
+}
+
 #[derive(Default)]
 pub struct PreviewChannel {
-    request: Mutex<Option<(String, f64)>>,
-    result: Mutex<Option<PreviewFrame>>,
+    state: Mutex<PreviewState>,
+    ready: Condvar,
 }
 
 impl PreviewChannel {
-    /// Asks for the frame at `seconds`; a newer request replaces an older one.
-    pub fn request(&self, source: &str, seconds: f64, wake: &dyn Fn()) {
-        if let Ok(mut slot) = self.request.lock() {
-            let changed = slot.as_ref().map(|(_, at)| *at != seconds).unwrap_or(true);
-            *slot = Some((source.to_string(), seconds));
-            if changed {
-                wake();
+    pub fn request(&self, source: &str, seconds: f64) {
+        let Ok(mut state) = self.state.lock() else { return };
+        if let Some((current, at)) = &state.target {
+            if current == source && *at == seconds {
+                return;
             }
         }
+        state.result = None;
+        state.target = Some((source.to_owned(), seconds));
+        state.pending = true;
+        self.ready.notify_one();
     }
 
-    pub fn take_request(&self) -> Option<(String, f64)> {
-        self.request.lock().ok().and_then(|mut slot| slot.take())
+    pub fn wait_for_request(&self) -> Option<(String, f64)> {
+        let state = self.state.lock().ok()?;
+        let mut state = self.ready.wait_while(state, |s| !s.pending).ok()?;
+        state.pending = false;
+        state.target.clone()
     }
 
-    pub fn publish(&self, frame: PreviewFrame, wake: &dyn Fn()) {
-        if let Ok(mut slot) = self.result.lock() {
-            *slot = Some(frame);
+    pub fn publish(&self, source: &str, frame: PreviewFrame, wake: &dyn Fn()) {
+        let Ok(mut state) = self.state.lock() else { return };
+        if let Some((current, at)) = &state.target
+            && current == source && *at == frame.seconds
+        {
+            state.result = Some(frame);
+            drop(state);
+            wake();
         }
-        wake();
     }
 
     pub fn peek(&self) -> Option<PreviewFrame> {
-        self.result.lock().ok().and_then(|slot| slot.clone())
+        self.state.lock().ok()?.result.clone()
     }
 
     pub fn clear(&self) {
-        if let Ok(mut slot) = self.result.lock() {
-            *slot = None;
-        }
-        if let Ok(mut slot) = self.request.lock() {
-            *slot = None;
+        if let Ok(mut state) = self.state.lock() {
+            *state = PreviewState::default();
         }
     }
 }
@@ -161,9 +175,6 @@ pub struct Shared {
     pub pending_fit: Mutex<Option<(f64, f64)>>,
     pub levels: Mutex<[f32; 24]>,
     pub cue: Mutex<Option<Cue>>,
-    /// Bumped whenever the subtitle pump replaces the cue, so the UI can
-    /// re-upload bitmap cues.
-    pub cue_seq: AtomicU64,
     pub time: Mutex<PlayerTime>,
     pub playing: AtomicBool,
     pub kind: Mutex<MediaKind>,
@@ -223,7 +234,6 @@ impl Shared {
             pending_fit: Mutex::new(None),
             levels: Mutex::new([0.0; 24]),
             cue: Mutex::new(None),
-            cue_seq: AtomicU64::new(0),
             time: Mutex::new(PlayerTime::default()),
             playing: AtomicBool::new(false),
             kind: Mutex::new(MediaKind::Video),
@@ -249,6 +259,15 @@ impl Shared {
             fullscreen_active: AtomicBool::new(false),
             scale_bits: AtomicU64::new(f64::to_bits(1.0)),
         }
+    }
+
+    pub fn set_library_open(&self, open: bool) {
+        self.library_open.store(open, Ordering::Release);
+        if !open {
+            // Also present the last frame when playback paused behind the library.
+            self.frame_wake.wake();
+        }
+        self.wake();
     }
 
     pub fn wake(&self) {
@@ -308,3 +327,35 @@ impl Shared {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_deduplicate_and_reject_late_results() {
+        let channel = PreviewChannel::default();
+        let frame = |seconds| PreviewFrame { seconds, rgba: Arc::new(vec![0; 4]), width: 1, height: 1 };
+        channel.request("video", 2.0);
+        assert_eq!(channel.wait_for_request(), Some(("video".into(), 2.0)));
+        channel.request("video", 2.0);
+        assert!(!channel.state.lock().unwrap().pending);
+        channel.request("video", 3.0);
+        channel.publish("video", frame(2.0), &|| panic!("stale wake"));
+        assert!(channel.peek().is_none());
+        channel.publish("video", frame(3.0), &|| {});
+        assert_eq!(channel.peek().unwrap().seconds, 3.0);
+        channel.clear();
+        channel.publish("video", frame(3.0), &|| panic!("late wake"));
+        assert!(channel.peek().is_none());
+    }
+
+    #[test]
+    fn clear_supersedes_unread_picture() {
+        let inbox = VideoInbox::default();
+        inbox.push(VideoFrame { rgba: vec![0; 4], width: 1, height: 1 }, &|| {});
+        inbox.clear(&|| {});
+        assert!(matches!(inbox.take(), Some(VideoUpdate::Clear)));
+        assert!(inbox.take().is_none());
+    }
+}

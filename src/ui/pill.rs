@@ -414,7 +414,7 @@ fn update_preview_request(shared: &Arc<Shared>, state: &mut PillState, response:
             let seconds = t * duration as f32;
             let bucket = (seconds as f64 * 4.0).round() / 4.0;
             let source = shared.current_source();
-            shared.preview.request(&source, bucket, &move || shared.wake());
+            shared.preview.request(&source, bucket);
         }
     } else {
         state.preview_active = false;

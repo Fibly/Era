@@ -180,8 +180,7 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
         crate::sequence::Player::pick(&shared);
     }
     if library.clicked {
-        shared.library_open.store(!library_open, std::sync::atomic::Ordering::Release);
-        shared.wake();
+        shared.set_library_open(!library_open);
     }
 }
 

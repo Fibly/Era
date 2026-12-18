@@ -96,9 +96,9 @@ Use the pin beside Minimize or the switch under **Settings → Glass** to keep t
 
 You need Rust 1.90+ (the project pins a recent stable toolchain), a GPU with
 Vulkan or DirectX 12, FFmpeg development libraries for the `ffmpeg-next`
-crate, and LLVM for bindgen. Check out
-[Photon](https://github.com/moonshift-studio/Photon) as a sibling directory
-named `Video Rendering Pipeline`. From the Era directory in PowerShell run
+crate, and LLVM for bindgen. Check out [Photon](https://github.com/moonshift-studio/Photon) with
+[RgbaConverter::convert_owned](https://github.com/moonshift-studio/Photon/pull/1)
+as a sibling folder named `Video Rendering Pipeline`. From the Era directory in PowerShell run
 
 ```
 ./scripts/build-player.ps1
