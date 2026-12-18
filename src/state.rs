@@ -157,6 +157,8 @@ pub struct Shared {
     pub waker: Mutex<Option<Waker>>,
     pub toasts: Mutex<Vec<Toast>>,
     pub video: VideoInbox,
+    pub sequence: crate::sequence::Player,
+    pub pending_fit: Mutex<Option<(f64, f64)>>,
     pub levels: Mutex<[f32; 24]>,
     pub cue: Mutex<Option<Cue>>,
     /// Bumped whenever the subtitle pump replaces the cue, so the UI can
@@ -217,6 +219,8 @@ impl Shared {
             waker: Mutex::new(None),
             toasts: Mutex::new(Vec::new()),
             video: VideoInbox::default(),
+            sequence: Default::default(),
+            pending_fit: Mutex::new(None),
             levels: Mutex::new([0.0; 24]),
             cue: Mutex::new(None),
             cue_seq: AtomicU64::new(0),

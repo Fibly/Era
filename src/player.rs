@@ -5,6 +5,7 @@
 //! subtitles and publishes events; this module copies the interesting bits
 //! into shared state and wakes the UI.
 
+use crate::sequence::Command;
 use crate::formats::{self, MediaKind};
 use crate::library::{Profile, TrackSig};
 use crate::state::{Cue, CueBitmap, PlayerTime, Shared, ToastIcon};
@@ -74,6 +75,7 @@ pub fn build_engine() -> EngineWiring {
 
 /// Stops the engine when the window closes.
 pub fn shutdown(shared: &Shared) {
+    shared.sequence.stop();
     shared.library.flush();
     if let Ok(mut runtime) = shared.runtime.lock() {
         if let Err(error) = runtime.shutdown() {
@@ -114,6 +116,7 @@ fn load_source(shared: &Shared, source: &str) -> Result<(), String> {
                 .to_string(),
         );
     }
+    shared.sequence.stop();
     shared
         .runtime
         .lock()
@@ -126,7 +129,12 @@ fn load_source(shared: &Shared, source: &str) -> Result<(), String> {
 /// Loads `source`, applies the saved playback settings, and starts playing.
 /// The probe of the new source lands later as a `SourceInfo` event, which
 /// announces the load, finalizes the media kind and applies remembered tracks.
-pub fn open_source(shared: &Shared, source: &str) -> Result<(), String> {
+pub fn open_source(shared: &Arc<Shared>, source: &str) -> Result<(), String> {
+    if formats::extension(source).as_deref() == Some("exr") && Path::new(source).is_file() {
+        crate::sequence::open(shared, Path::new(source), false);
+        return Ok(());
+    }
+    let switch = shared.sequence.switching.lock().map_err(|_| "Cannot switch source")?;
     let settings = shared.settings.get();
     // Load failures — an unsupported format, a missing file — surface as a
     // notification instead of the controller's error strip, so a bad file
@@ -199,11 +207,15 @@ pub fn open_source(shared: &Shared, source: &str) -> Result<(), String> {
     }
     shared.set_error(None);
     shared.wake();
+    drop(switch);
     Ok(())
 }
 
 /// Opens the video `delta` places away in the folder playlist, off-thread.
 pub fn advance_playlist(shared: Arc<Shared>, delta: i64) {
+    if shared.sequence.multiframe() && shared.sequence.send(Command::Step(delta)) {
+        return;
+    }
     std::thread::spawn(move || {
         let target = shared
             .playlist
@@ -217,14 +229,14 @@ pub fn advance_playlist(shared: Arc<Shared>, delta: i64) {
                 }
             }
             None => shared.notify(
-                if delta > 0 { "No next video" } else { "No previous video" },
+                if delta > 0 { "No next file" } else { "No previous file" },
                 None,
             ),
         }
     });
 }
 
-pub fn play_playlist_item(shared: &Shared, index: usize) -> Result<(), String> {
+pub fn play_playlist_item(shared: &Arc<Shared>, index: usize) -> Result<(), String> {
     let target = shared
         .playlist
         .lock()
@@ -239,6 +251,7 @@ pub fn play_playlist_item(shared: &Shared, index: usize) -> Result<(), String> {
 // ----- transport -----
 
 pub fn toggle_playback(shared: &Shared) -> Result<(), String> {
+    if shared.sequence.send(Command::Toggle) { return Ok(()); }
     let runtime = shared
         .runtime
         .lock()
@@ -251,6 +264,7 @@ pub fn toggle_playback(shared: &Shared) -> Result<(), String> {
 }
 
 pub fn seek_media(shared: &Shared, seconds: f64) -> Result<(), String> {
+    if shared.sequence.send(Command::Seek(seconds)) { return Ok(()); }
     let micros = (seconds * 1_000_000.0).round() as i64;
     if micros < 0 {
         return Err("Seek position cannot be negative.".to_string());
@@ -270,6 +284,8 @@ pub fn seek_media(shared: &Shared, seconds: f64) -> Result<(), String> {
 /// Seeks relative to the current position. `frames` steps by whole video
 /// frames (pausing first); otherwise `delta_micros` is used.
 pub fn seek_relative(shared: &Shared, delta_micros: i64, frames: Option<i64>) -> Result<(), String> {
+    let command = frames.map_or(Command::Relative(delta_micros as f64 / 1_000_000.0), Command::Step);
+    if shared.sequence.send(command) { return Ok(()); }
     let runtime = shared
         .runtime
         .lock()
@@ -930,12 +946,9 @@ fn publish_kind(shared: &Shared, kind: MediaKind) {
 /// correct the UI when it differs. The first probe of each source also
 /// announces the load and applies remembered track choices.
 fn on_source_probed(shared: &Shared, info: &MediaInfo) {
-    let current_matches = shared
-        .source
-        .lock()
-        .map(|current| *current == info.source_uri)
-        .unwrap_or(false);
-    if !current_matches {
+    // Match and publish under the same source lock as load_source.
+    let Ok(current) = shared.source.lock() else { return };
+    if *current != info.source_uri {
         // A newer load is already in flight; this probe is stale.
         return;
     }
@@ -955,6 +968,7 @@ fn on_source_probed(shared: &Shared, info: &MediaInfo) {
         })
         .unwrap_or(false);
     publish_kind(shared, kind);
+    drop(current);
     if first_probe {
         shared.notify(
             match kind {
@@ -981,6 +995,7 @@ fn spawn_media_event_pump(shared: Arc<Shared>) {
 
     std::thread::spawn(move || {
         while let Ok(event) = events.recv() {
+            if shared.sequence.active() { continue; }
             match event {
                 PlaybackEvent::LoadFailed { source, message } => {
                     shared.toast(
@@ -1040,6 +1055,7 @@ fn spawn_time_pump(shared: Arc<Shared>) {
         let mut still_ticks = 0;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            if shared.sequence.active() { continue; }
             let mut finished = false;
             let time = {
                 // A seek holds the lock while it flushes; skip that tick.
@@ -1103,6 +1119,7 @@ fn spawn_subtitle_pump(shared: Arc<Shared>) {
         let mut last_key: Option<(i64, i64, String)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(80));
+            if shared.sequence.active() { continue; }
             let payload = {
                 let Ok(runtime) = shared.runtime.try_lock() else {
                     continue;

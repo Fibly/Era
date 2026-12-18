@@ -82,6 +82,7 @@ pub struct Settings {
     /// Play the next video in the folder playlist when one ends.
     pub autoplay: bool,
     pub glass: GlassSettings,
+    pub sequence: crate::sequence::Settings,
 }
 
 impl Default for Settings {
@@ -94,6 +95,7 @@ impl Default for Settings {
             subtitle_style: SubtitleStyle::default(),
             autoplay: true,
             glass: GlassSettings::default(),
+            sequence: Default::default(),
         }
     }
 }
