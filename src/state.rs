@@ -149,6 +149,7 @@ impl PreviewChannel {
 /// Everything the UI and the background threads share.
 pub struct Shared {
     pub runtime: Mutex<EngineRuntime>,
+    pub shutdown: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Newest decoded frame from the engine, consumed by the conversion
     /// thread.
     pub slot: media_playback_engine::renderer::LatestFrameSlot,
@@ -157,6 +158,7 @@ pub struct Shared {
     pub waker: Mutex<Option<Waker>>,
     pub toasts: Mutex<Vec<Toast>>,
     pub video: VideoInbox,
+    pub pending_fit: Mutex<Option<(f64, f64)>>,
     pub levels: Mutex<[f32; 24]>,
     pub cue: Mutex<Option<Cue>>,
     /// Bumped whenever the subtitle pump replaces the cue, so the UI can
@@ -212,11 +214,13 @@ impl Shared {
         let loaded = settings.get();
         Self {
             runtime: Mutex::new(wiring.runtime),
+            shutdown: Mutex::new(None),
             slot: wiring.slot,
             frame_wake: wiring.frame_wake,
             waker: Mutex::new(None),
             toasts: Mutex::new(Vec::new()),
             video: VideoInbox::default(),
+            pending_fit: Mutex::new(None),
             levels: Mutex::new([0.0; 24]),
             cue: Mutex::new(None),
             cue_seq: AtomicU64::new(0),

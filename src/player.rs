@@ -72,6 +72,26 @@ pub fn build_engine() -> EngineWiring {
     EngineWiring { runtime, slot, frame_wake }
 }
 
+/// Overlap the engine's orderly shutdown with the window and GPU teardown.
+/// Both the caption button and Alt+F4 can initiate this, but only once.
+pub fn begin_shutdown(shared: &Arc<Shared>) {
+    if let Ok(mut task) = shared.shutdown.lock() && task.is_none() {
+        let worker = shared.clone();
+        *task = std::thread::Builder::new().name("era-shutdown".into())
+            .spawn(move || shutdown(&worker)).ok();
+    }
+}
+
+pub fn finish_shutdown(shared: &Shared) {
+    let task = shared.shutdown.lock().ok().and_then(|mut task| task.take());
+    if let Some(task) = task {
+        if task.join().is_ok() {
+            return;
+        }
+    }
+    shutdown(shared);
+}
+
 /// Stops the engine when the window closes.
 pub fn shutdown(shared: &Shared) {
     shared.library.flush();
@@ -114,12 +134,26 @@ fn load_source(shared: &Shared, source: &str) -> Result<(), String> {
                 .to_string(),
         );
     }
-    shared
-        .runtime
-        .lock()
-        .map_err(|_| "Media engine state is unavailable.".to_string())?
-        .load(MediaSource::new(source.to_string()))
+    let runtime = shared.runtime.lock().map_err(|_| "Media engine state is unavailable.")?;
+    // Publish the source before the probe handler can inspect it, even if
+    // the demuxer finishes while the load command is returning.
+    let mut current = shared.source.lock().map_err(|_| "Media source is unavailable.")?;
+    runtime.load(MediaSource::new(source.to_owned()))
         .map_err(|error| format!("Could not load the media source: {error}"))?;
+    if let Ok(mut probed) = shared.probed_source.lock() {
+        probed.clear();
+    }
+    // Install the provisional kind under the same lock as the source. A
+    // fast SourceInfo received during window initialization must win.
+    let kind = formats::classify(source, None);
+    if let Ok(mut provisional) = shared.kind.lock() {
+        *provisional = kind;
+    }
+    if kind == MediaKind::Audio {
+        shared.slot.take();
+        shared.video.clear(&|| shared.wake());
+    }
+    *current = source.to_owned();
     Ok(())
 }
 
@@ -127,6 +161,14 @@ fn load_source(shared: &Shared, source: &str) -> Result<(), String> {
 /// The probe of the new source lands later as a `SourceInfo` event, which
 /// announces the load, finalizes the media kind and applies remembered tracks.
 pub fn open_source(shared: &Shared, source: &str) -> Result<(), String> {
+    open_when_ready(shared, source, None)
+}
+
+pub fn open_when_ready(
+    shared: &Shared,
+    source: &str,
+    window: Option<std::sync::mpsc::Receiver<()>>,
+) -> Result<(), String> {
     let settings = shared.settings.get();
     // Load failures — an unsupported format, a missing file — surface as a
     // notification instead of the controller's error strip, so a bad file
@@ -139,30 +181,11 @@ pub fn open_source(shared: &Shared, source: &str) -> Result<(), String> {
         );
         return Ok(());
     }
-    // The engine's load is asynchronous: classify from the extension alone —
-    // exact for images and audio — and let the probe finalize the kind.
-    let kind = formats::classify(source, None);
-    if let Ok(mut current) = shared.kind.lock() {
-        *current = kind;
+    if let Some(ready) = window && ready.recv().is_err() {
+        return Ok(());
     }
-    if kind == MediaKind::Audio {
-        // The audio path produces no picture, so drop the previous video
-        // frame now or it stays on screen instead of the visualizer.
-        let _ = shared.slot.take();
-        shared.video.clear(&|| shared.wake());
-    }
+    let kind = shared.current_kind();
     shared.wake();
-    // Arm the probe announcement: re-opening the same file must announce
-    // again even though `probed_source` still names it from the last time.
-    if let Ok(mut probed) = shared.probed_source.lock() {
-        probed.clear();
-    }
-    if let Ok(mut playlist) = shared.playlist.lock() {
-        playlist.focus(source);
-    }
-    if let Ok(mut current) = shared.source.lock() {
-        *current = source.to_string();
-    }
     {
         let runtime = shared
             .runtime
@@ -198,6 +221,11 @@ pub fn open_source(shared: &Shared, source: &str) -> Result<(), String> {
         }
     }
     shared.set_error(None);
+    shared.wake();
+    // Playback is underway before we enumerate and sort adjacent files.
+    if let Ok(mut playlist) = shared.playlist.lock() && shared.current_source() == source {
+        playlist.focus(source);
+    }
     shared.wake();
     Ok(())
 }
@@ -930,12 +958,9 @@ fn publish_kind(shared: &Shared, kind: MediaKind) {
 /// correct the UI when it differs. The first probe of each source also
 /// announces the load and applies remembered track choices.
 fn on_source_probed(shared: &Shared, info: &MediaInfo) {
-    let current_matches = shared
-        .source
-        .lock()
-        .map(|current| *current == info.source_uri)
-        .unwrap_or(false);
-    if !current_matches {
+    // Match and publish under the same source lock as load_source.
+    let Ok(current) = shared.source.lock() else { return };
+    if *current != info.source_uri {
         // A newer load is already in flight; this probe is stale.
         return;
     }
@@ -955,6 +980,7 @@ fn on_source_probed(shared: &Shared, info: &MediaInfo) {
         })
         .unwrap_or(false);
     publish_kind(shared, kind);
+    drop(current);
     if first_probe {
         shared.notify(
             match kind {

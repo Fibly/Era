@@ -45,13 +45,13 @@ impl Playlist {
             if let Ok(entries) = std::fs::read_dir(folder) {
                 for entry in entries.flatten() {
                     let path = entry.path();
-                    if crate::formats::is_media_file(&path) && path.is_file() {
+                    if crate::formats::is_media_file(&path) && entry.file_type().is_ok_and(|ty| ty.is_file() || (ty.is_symlink() && path.is_file())) {
                         items.push(path.to_string_lossy().into_owned());
                     }
                 }
             }
         }
-        items.sort_by(|a, b| natural_cmp(&file_name(a), &file_name(b)));
+        items.sort_by_cached_key(|item| natural_key(&file_name(item)));
         match items.iter().position(|item| item == source) {
             Some(position) => {
                 self.items = items;
@@ -98,32 +98,31 @@ pub fn file_name(path: &str) -> String {
         .unwrap_or_else(|| path.to_string())
 }
 
-/// Compares names so that "Episode 2" sorts before "Episode 10".
-pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    fn chunks(text: &str) -> Vec<(bool, String)> {
-        let mut out: Vec<(bool, String)> = Vec::new();
-        for character in text.to_lowercase().chars() {
-            let digit = character.is_ascii_digit();
-            match out.last_mut() {
-                Some((is_digit, run)) if *is_digit == digit => run.push(character),
-                _ => out.push((digit, character.to_string())),
-            }
-        }
-        out
-    }
-    let (left, right) = (chunks(a), chunks(b));
-    for (x, y) in left.iter().zip(right.iter()) {
-        let order = if x.0 && y.0 {
-            let (xn, yn) = (x.1.trim_start_matches('0'), y.1.trim_start_matches('0'));
-            xn.len().cmp(&yn.len()).then_with(|| xn.cmp(yn))
+/// Precompute one sortable key per file. Significant digit length sorts
+/// arbitrarily long numbers correctly without integer parsing.
+fn natural_key(text: &str) -> Vec<(u8, usize, String)> {
+    let mut runs: Vec<(u8, usize, String)> = Vec::new();
+    for character in text.to_lowercase().chars() {
+        let digit = character.is_ascii_digit();
+        if let Some((kind, _, run)) = runs.last_mut() && (*kind == 1) == digit {
+            run.push(character);
         } else {
-            x.1.cmp(&y.1)
-        };
-        if order != Ordering::Equal {
-            return order;
+            let kind = if digit { 1 } else if character < '0' { 0 } else { 2 };
+            runs.push((kind, 0, character.to_string()));
         }
     }
-    left.len().cmp(&right.len())
+    for (kind, length, run) in &mut runs {
+        if *kind == 1 {
+            let zeros = run.len() - run.trim_start_matches('0').len();
+            run.drain(..zeros);
+            *length = run.len();
+        }
+    }
+    runs
+}
+
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    natural_key(a).cmp(&natural_key(b))
 }
 
 /// Identifies a track by the metadata that stays stable between episodes.

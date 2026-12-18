@@ -108,16 +108,22 @@ fn main() {
     }
 
     let shared = Arc::new(Shared::new(data_dir()));
+    // Subscribe before a fast local file can finish probing.
+    player::spawn_pumps(shared.clone());
+    video::spawn_convert_thread(shared.clone());
+    // Probe the initial source while rust-glass creates the renderer. Start
+    // its playback clock only when the window can show the first picture.
+    let mut app = app::EraApp::new(shared.clone());
     if let Some(source) = arg {
+        let ready = app.startup_signal();
         let worker = shared.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            let _ = player::open_source(&worker, &source);
+            if let Err(error) = player::open_when_ready(&worker, &source, Some(ready)) {
+                worker.set_error(Some(error));
+            }
         });
     }
     spawn_open_watcher(shared.clone());
-    player::spawn_pumps(shared.clone());
-    video::spawn_convert_thread(shared.clone());
 
     let options = rust_glass::Options {
         title: "Era".into(),
@@ -126,8 +132,8 @@ fn main() {
         icon: ui::brand::window_icon(),
         ..Default::default()
     };
-    if let Err(error) = rust_glass::run(options, app::EraApp::new(shared.clone())) {
+    if let Err(error) = rust_glass::run(options, app) {
         eprintln!("Era exited with an error: {error}");
     }
-    player::shutdown(&shared);
+    player::finish_shutdown(&shared);
 }

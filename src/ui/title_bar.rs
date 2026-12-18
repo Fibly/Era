@@ -201,7 +201,10 @@ fn window_button(
         match key {
             "min" => player::minimize_window(shared),
             "max" => player::maximize_window(shared),
-            _ => ui.ctx.host_commands.push(rust_glass::context::HostCommand::Close),
+            _ => {
+                player::begin_shutdown(shared);
+                ui.ctx.host_commands.push(rust_glass::context::HostCommand::Close);
+            }
         }
     }
 }
