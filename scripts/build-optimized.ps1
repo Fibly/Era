@@ -12,7 +12,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Could not resolve build dependencies." }
     $metadata = $json | ConvertFrom-Json
     $glass = & (Join-Path $PSScriptRoot 'prepare-glass.ps1') -Metadata $metadata
-    $override = 'paths = ["{0}"]' -f $glass.Replace('\','/')
+    $text = & (Join-Path $PSScriptRoot 'prepare-glass.ps1') -Metadata $metadata -Text
+    $override = 'paths = ["{0}", "{1}"]' -f $glass.Replace('\','/'), $text.Replace('\','/')
     $configPath = Join-Path $glass 'optimized.toml'
     [IO.File]::WriteAllText($configPath, $override)
     cargo --config $configPath build --locked --release

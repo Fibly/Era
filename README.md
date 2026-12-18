@@ -55,6 +55,14 @@ crate, and LLVM for bindgen. From this directory:
 cargo build --release
 ```
 
+For the optimized Windows release, run `./scripts/build-optimized.ps1` in
+PowerShell with Git installed. It applies the version-checked patches in
+`scripts` to private copies of rust-glass and cosmic-text under `target`.
+The release tries hardware Vulkan before normal adapter selection and
+respects `WGPU_BACKEND`. Font discovery and the first font matches run
+during graphics setup. The upload filter preserves the full mip chain.
+Plain Cargo builds use the upstream crates.
+
 The binary lands at `target/release/era.exe`. Run `cargo test` for the unit
 tests (format classification, playlist naming, and the aspect-lock math).
 

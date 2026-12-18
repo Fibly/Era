@@ -1,0 +1,84 @@
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -16,7 +16,7 @@
+ use winit::window::{CursorIcon, Window, WindowId};
+
+ use cosmic_text::fontdb;
+-use crate::text::TextEngine;
++use crate::text::{PreparedFonts, TextEngine};
+ use crate::color::Color;
+ use crate::context::{Context, Cursor, HostCommand, Waker};
+ use crate::geometry::{Rect, vec2};
+@@ -236,7 +236,7 @@
+ struct Host<A: App> {
+     app: A,
+     ctx: Context,
+-    fonts: Option<std::thread::JoinHandle<fontdb::Database>>,
++    fonts: Option<std::thread::JoinHandle<PreparedFonts>>,
+     options: Options,
+     live: Option<Live>,
+     proxy: EventLoopProxy<HostEvent>,
+@@ -263,13 +263,8 @@
+ pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
+     let start = Instant::now();
+     let el = EventLoop::<HostEvent>::with_user_event().build().map_err(|e| e.to_string())?;
+-    // Scan fonts while the main thread initializes the window and GPU.
+-    // Only the font database crosses threads. Layout stays on the UI thread.
+-    let fonts = std::thread::spawn(|| {
+-        let mut db = fontdb::Database::new();
+-        db.load_system_fonts();
+-        db
+-    });
++    // Resolve the UI fonts while the main thread initializes graphics.
++    let fonts = std::thread::spawn(PreparedFonts::load);
+     let mut host = Host {
+         app,
+         ctx: Context::with_text(TextEngine::with_fonts(fontdb::Database::new())),
+@@ -366,8 +361,7 @@
+         surface.configure(&gpu.device, &config);
+         let renderer = Renderer::new(&gpu, format);
+         if let Some(fonts) = self.fonts.take() {
+-            let db = fonts.join().map_err(|_| "font discovery failed")?;
+-            self.ctx.text = TextEngine::with_fonts(db);
++            fonts.join().map_err(|_| "font discovery failed")?.install(&mut self.ctx.text);
+         }
+         log::info!("rendering on {}", gpu.describe());
+         Ok(Live { window, gpu, surface, config, renderer, cursor: Cursor::Default, access, ime: None })
+--- a/src/text.rs
++++ b/src/text.rs
+@@ -244,6 +244,35 @@
+     /// shows from the last frame is no longer valid.
+     pub(crate) atlas_reset: bool,
+     grown: bool,
++}
++
++/// Only the shaping state crosses the worker boundary. Text layouts use
++/// Rc and belong to the UI thread that draws them.
++pub(crate) struct PreparedFonts {
++    fonts: FontSystem,
++    buffer: Buffer,
++    sans: String,
++    mono: String,
++}
++
++impl PreparedFonts {
++    pub(crate) fn load() -> Self {
++        let mut text = TextEngine::new();
++        // Resolve the first title and transport font matches before the
++        // first frame. Keep the font cache but discard these example layouts.
++        for weight in [Weight::Regular, Weight::Medium, Weight::Semibold] {
++            text.shape("Aa 00:00", &TextStyle::new(14.0).weight(weight));
++        }
++        let TextEngine { fonts, buffer, sans, mono, .. } = text;
++        Self { fonts, buffer, sans, mono }
++    }
++
++    pub(crate) fn install(self, text: &mut TextEngine) {
++        text.fonts = self.fonts;
++        text.buffer = self.buffer;
++        text.sans = self.sans;
++        text.mono = self.mono;
++    }
+ }
+
+ impl Default for TextEngine {
