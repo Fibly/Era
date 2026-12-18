@@ -35,7 +35,7 @@ seeking, and live-tunable glass appearance.
   motion, and increased contrast map directly onto the rust-glass theme and
   persist in settings.
 - **Settings window** — a sidebar-driven overlay covering Playback,
-  Audio & Subtitles, Subtitle Style, Glass, Image Sequences, and Updates.
+  Audio & Subtitles, Subtitle Style, Appearance, Image Sequences, and Updates.
 - **Dynamic fullscreen** — hide the title bar while keeping the window at its
   current size and position, so the picture fills the space the frame used;
   or true borderless fullscreen.
@@ -90,7 +90,15 @@ restore the files, choose another config or clear the selection.
 
 ## Keep on top
 
-Use the pin beside Minimize or the switch under **Settings → Glass** to keep this window on top until you unpin or quit.
+Use the pin beside Minimize or the switch under **Settings → Appearance** to keep this window on top until you unpin or quit.
+
+## Appearance
+
+In **Settings → Appearance**, choose a custom icon or accent. Era
+saves a square copy of the icon in its app data folder. Reset restores the
+built-in mark. The title bar, empty state and running window use this icon.
+Installed shortcuts and the executable keep their original icon. Bright
+accents are darkened on controls to keep white labels readable.
 
 ## Building
 

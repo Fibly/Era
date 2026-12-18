@@ -6,6 +6,7 @@
 
 use rust_glass::prelude::*;
 
+pub mod app_icon;
 pub mod artwork;
 pub mod brand;
 pub mod compact;

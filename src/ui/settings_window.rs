@@ -1,6 +1,6 @@
 //! The settings overlay: a glass panel with a macOS-style sidebar of icon
 //! tiles and scrolling panes (Playback, Audio & Subtitles, Subtitle Style,
-//! Glass, Image Sequences, Updates) grouped in cards with headers above them.
+//! Appearance, Image Sequences, Updates) grouped in cards with headers above them.
 
 use crate::player;
 use crate::state::Shared;
@@ -34,12 +34,28 @@ impl SequencePanel {
     }
 }
 
+use crate::ui::app_icon::AppIcon;
+
+pub struct Preferences {
+    icon: AppIcon,
+}
+
+impl Preferences {
+    pub fn new(shared: &Shared) -> Self {
+        Self { icon: AppIcon::new(shared) }
+    }
+
+    pub fn sync(&mut self, ctx: &mut Context, shared: &Arc<Shared>) {
+        self.icon.sync(ctx, shared);
+    }
+}
 const WIDTH: f32 = 720.0;
 const HEIGHT: f32 = 520.0;
 const SIDEBAR_WIDTH: f32 = 200.0;
 
 /// Draws the settings overlay when `open`; clicking outside closes it.
-pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, open: &mut bool, pane: &mut usize, panel: &mut SequencePanel) {
+pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, open: &mut bool, pane: &mut usize,
+    panel: &mut SequencePanel, preferences: &mut Preferences) {
     // Scrim catches clicks outside the panel and closes the window.
     let scrim = ctx.layer(Id::new("settings-scrim"), Order::Window);
     ctx.painter(scrim, Rect::EVERYTHING)
@@ -96,7 +112,7 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, open: &mut bo
             (Icon::Sliders, "Playback"),
             (Icon::Music, "Audio & Subtitles"),
             (Icon::Palette, "Subtitle Style"),
-            (Icon::Layers, "Glass"),
+            (Icon::Layers, "Appearance"),
             (Icon::Photo, "Image Sequences"),
             (Icon::Download, "Updates"),
         ];
@@ -127,7 +143,7 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, open: &mut bo
                     0 => playback_pane(ui, &shared),
                     1 => tracks_pane(ui, &shared),
                     2 => subtitle_style_pane(ui, &shared),
-                    3 => glass_pane(ui, &shared),
+                    3 => appearance_pane(ui, &shared, &mut preferences.icon),
                     4 => panel.options.draw(ui, &shared, Some(open)),
                     _ => updates_pane(ui, &shared),
                 });
@@ -389,7 +405,39 @@ fn commit_style(shared: &Arc<Shared>, style: crate::settings::SubtitleStyle) {
     shared.bump_settings();
 }
 
-fn glass_pane(ui: &mut Ui, shared: &Arc<Shared>) {
+fn appearance_pane(ui: &mut Ui, shared: &Arc<Shared>, icon: &mut AppIcon) {
+    group(ui, "Personalization", |ui| {
+        SettingsRow::new("Accent color").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let mut color = Color::hex(shared.settings.get().glass.accent);
+                let changed = color_swatch(ui, &mut color);
+                let reset = ui.add(Button::new("Reset").small()).clicked();
+                if reset || changed {
+                    let accent = if reset { Color::BLUE } else { color };
+                    shared.settings.update(|settings| settings.glass.accent = accent.to_hex());
+                    shared.bump_settings();
+                }
+            });
+        });
+        ui.separator();
+        SettingsRow::new("App icon").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (image, aspect, tint) = crate::ui::brand::logo(ui.ctx);
+                let bounds = ui.allocate(vec2(24.0 * aspect, 24.0));
+                ui.painter().image(bounds, 0.0, image, rect(0.0, 0.0, 1.0, 1.0), tint);
+                ui.add_enabled(!icon.busy(), |ui| {
+                    if ui.add(Button::new("Choose…").small()).clicked() {
+                        icon.choose(shared);
+                    }
+                });
+                ui.add_enabled(icon.custom() && !icon.busy(), |ui| {
+                    if ui.add(Button::new("Reset").small()).clicked() {
+                        icon.reset(ui.ctx, shared);
+                    }
+                });
+            });
+        });
+    });
     group(ui, "Window", |ui| {
         let mut pinned = player::pinned(shared);
         SettingsRow::new("Keep on top").show(ui, |ui| {
@@ -518,7 +566,7 @@ fn color_swatch(ui: &mut Ui, color: &mut Color) -> bool {
     let r = ui.allocate_response(vec2(46.0, 26.0), Sense::Click);
     ui.ctx.focusable(r.id);
     if let Some(n) = ui.access(r.id, Role::ColorWell, r.rect) {
-        n.value(format!("#{:06X}", before >> 8));
+        n.value(format!("#{:06X}", before));
     }
     if r.hovered {
         ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
@@ -530,6 +578,7 @@ fn color_swatch(ui: &mut Ui, color: &mut Color) -> bool {
     let mut p = ui.painter();
     p.fill(r.rect, 6.0, *color);
     p.stroke(r.rect, 6.0, 1.0, separator);
+    ui.focus_ring(r.id, r.rect, 6.0);
     // The hue is remembered so dragging the pad does not spin the wheel.
     #[derive(Clone, Copy, Default)]
     struct Hue {
@@ -623,7 +672,12 @@ fn color_swatch(ui: &mut Ui, color: &mut Color) -> bool {
         }
         ui.separator();
         SettingsRow::new("Hex").show(ui, |ui| {
-            ui.caption(&format!("#{:06X}", color.to_hex() >> 8));
+            let value = format!("#{:06X}", color.to_hex());
+            let layout = ui.layout_text(&value, &TextStyle::new(13.0).weight(Weight::Medium));
+            let bounds = ui.allocate(vec2(layout.size.x, 32.0));
+            let position = bounds.center() - layout.size * 0.5;
+            let ink = ui.surface.text_color();
+            ui.painter().text(position, &layout, ink);
         });
     });
     hs.hex = color.to_hex();

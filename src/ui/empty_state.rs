@@ -29,10 +29,9 @@ pub fn draw(ctx: &mut Context, area: Rect, shared: &Arc<Shared>) {
 
     let text = "Nothing playing yet";
     let layout = ui.layout_text(text, &TextStyle::new(32.0).weight(Weight::Semibold));
-    let logo = brand::logo(ui.ctx);
-    let logo_w = LOGO_HEIGHT * brand::aspect();
+    let (logo, aspect, logo_color) = brand::logo(ui.ctx);
+    let logo_w = LOGO_HEIGHT * aspect;
     let dark = ui.ctx.theme.dark;
-    let logo_color = brand::mark_color(dark);
     let text_color = if dark { Color::white(0.92) } else { Color::hex(0x1D1D1D) };
 
     let button_h = ui.ctx.theme.control_height;

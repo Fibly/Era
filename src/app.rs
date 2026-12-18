@@ -29,6 +29,7 @@ pub struct EraApp {
     settings_open: bool,
     settings_pane: usize,
     sequence_panel: settings_window::SequencePanel,
+    preferences: settings_window::Preferences,
     last_move: f64,
     controls_visible: bool,
     settings_seen: u64,
@@ -54,6 +55,7 @@ impl EraApp {
     pub fn new(shared: Arc<Shared>) -> Self {
         Self {
             settings: shared.settings.get(),
+            preferences: settings_window::Preferences::new(&shared),
             shared,
             video: video_layer::VideoLayer::default(),
             subtitle_ui: subtitles::SubtitleUi::default(),
@@ -217,8 +219,11 @@ impl App for EraApp {
         player::sync_window_chrome(&self.shared);
 
         // Theme follows the glass settings every frame.
+        self.sync_settings();
+        self.preferences.sync(ctx, &self.shared);
         let glass: GlassSettings = self.settings.glass.clone();
         ctx.theme.dark = glass.dark;
+        ctx.theme.accent = crate::settings::control_accent(glass.accent);
         ctx.theme.glass_tint = glass.glass_tint;
         ctx.theme.reduce_transparency = glass.reduce_transparency;
         ctx.theme.reduce_motion = glass.reduce_motion;
@@ -259,7 +264,6 @@ impl App for EraApp {
         self.error = self.shared.error.lock().ok().and_then(|error| error.clone());
         self.cue = self.shared.cue.lock().ok().and_then(|cue| cue.clone());
         self.levels = self.shared.levels.lock().map(|levels| *levels).unwrap_or([0.0; 24]);
-        self.sync_settings();
 
         // The library page replaces the player surface entirely: no media
         // shortcuts, no controls, no seek previews while browsing.
@@ -388,8 +392,8 @@ impl App for EraApp {
         self.preview_ui.draw(ctx, self.pill.slider_rect, preview);
 
         if self.settings_open {
-            settings_window::draw(ctx, screen, &self.shared, &mut self.settings_open, &mut self.settings_pane,
-                &mut self.sequence_panel);
+            settings_window::draw(ctx, screen, &self.shared, &mut self.settings_open,
+                &mut self.settings_pane, &mut self.sequence_panel, &mut self.preferences);
         }
 
         // Escape closes the settings overlay, then leaves dynamic fullscreen.
