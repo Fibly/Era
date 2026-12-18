@@ -21,6 +21,7 @@ const LIBRARY_REFRESH: f64 = 2.0;
 
 pub struct EraApp {
     shared: Arc<Shared>,
+    startup: Option<mpsc::Sender<()>>,
     video: video_layer::VideoLayer,
     subtitle_ui: subtitles::SubtitleUi,
     preview_ui: seek_preview::PreviewUi,
@@ -58,6 +59,7 @@ impl EraApp {
             settings: shared.settings.get(),
             preferences: settings_window::Preferences::new(&shared),
             shared,
+            startup: None,
             video: video_layer::VideoLayer::default(),
             subtitle_ui: subtitles::SubtitleUi::default(),
             preview_ui: seek_preview::PreviewUi::default(),
@@ -85,6 +87,12 @@ impl EraApp {
             library_snapshot_at: 0.0,
             folder_pick: None,
         }
+    }
+
+    pub fn startup_signal(&mut self) -> mpsc::Receiver<()> {
+        let (tx, rx) = mpsc::channel();
+        self.startup = Some(tx);
+        rx
     }
 
     fn sync_settings(&mut self) {
@@ -182,6 +190,9 @@ impl App for EraApp {
         if let Some(waker) = ctx.waker() {
             self.shared.store_waker(waker);
         }
+        if let Some(ready) = self.startup.take() {
+            let _ = ready.send(());
+        }
         ctx.theme.dark = true;
         ctx.clear_color = Color::BLACK;
     }
@@ -207,6 +218,7 @@ impl App for EraApp {
     }
 
     fn close_requested(&mut self, _ctx: &mut Context) -> bool {
+        player::begin_shutdown(&self.shared);
         true
     }
 
@@ -246,6 +258,7 @@ impl App for EraApp {
         }
 
         self.sequence_panel.sync(&self.shared);
+        // A local file can decode before the window exists.
         if let Some((width, height)) = self.shared.pending_fit.lock().ok().and_then(|mut fit| fit.take()) {
             crate::video::window_frame_fit(&self.shared, width, height);
         }

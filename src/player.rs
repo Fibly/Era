@@ -73,6 +73,38 @@ pub fn build_engine() -> EngineWiring {
     EngineWiring { runtime, slot, frame_wake }
 }
 
+/// Overlap the engine's orderly shutdown with the window and GPU teardown.
+/// Both the caption button and Alt+F4 can initiate this, but only once.
+pub fn begin_shutdown(shared: &Arc<Shared>) {
+    // Stop accepting file handoffs before the window disappears. The GPU
+    // driver can take hundreds of milliseconds to release a swapchain.
+    if let Some(watcher) = shared.watcher.lock().ok().and_then(|mut slot| slot.take()) {
+        watcher.stop();
+    }
+    let hwnd = shared.hwnd();
+    if hwnd != 0 {
+        use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+        unsafe {
+            let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
+        }
+    }
+    if let Ok(mut task) = shared.shutdown.lock() && task.is_none() {
+        let worker = shared.clone();
+        *task = std::thread::Builder::new().name("era-shutdown".into())
+            .spawn(move || shutdown(&worker)).ok();
+    }
+}
+
+pub fn finish_shutdown(shared: &Shared) {
+    let task = shared.shutdown.lock().ok().and_then(|mut task| task.take());
+    if let Some(task) = task {
+        if task.join().is_ok() {
+            return;
+        }
+    }
+    shutdown(shared);
+}
+
 /// Stops the engine when the window closes.
 pub fn shutdown(shared: &Shared) {
     shared.sequence.stop();
@@ -117,12 +149,26 @@ fn load_source(shared: &Shared, source: &str) -> Result<(), String> {
         );
     }
     shared.sequence.stop();
-    shared
-        .runtime
-        .lock()
-        .map_err(|_| "Media engine state is unavailable.".to_string())?
-        .load(MediaSource::new(source.to_string()))
+    let runtime = shared.runtime.lock().map_err(|_| "Media engine state is unavailable.")?;
+    // Publish the source before the probe handler can inspect it, even if
+    // the demuxer finishes while the load command is returning.
+    let mut current = shared.source.lock().map_err(|_| "Media source is unavailable.")?;
+    runtime.load(MediaSource::new(source.to_owned()))
         .map_err(|error| format!("Could not load the media source: {error}"))?;
+    if let Ok(mut probed) = shared.probed_source.lock() {
+        probed.clear();
+    }
+    // Install the provisional kind under the same lock as the source. A
+    // fast SourceInfo received during window initialization must win.
+    let kind = formats::classify(source, None);
+    if let Ok(mut provisional) = shared.kind.lock() {
+        *provisional = kind;
+    }
+    if kind == MediaKind::Audio {
+        shared.slot.take();
+        shared.video.clear(&|| shared.wake());
+    }
+    *current = source.to_owned();
     Ok(())
 }
 
@@ -130,7 +176,32 @@ fn load_source(shared: &Shared, source: &str) -> Result<(), String> {
 /// The probe of the new source lands later as a `SourceInfo` event, which
 /// announces the load, finalizes the media kind and applies remembered tracks.
 pub fn open_source(shared: &Arc<Shared>, source: &str) -> Result<(), String> {
+    open_when_ready(shared, source, None)
+}
+
+/// Photon already starts at zero on load. Only reuse that position when
+/// the startup probe confirms a simple timeline with no track choices.
+/// Subtitles need a flush and delayed streams need the seek target clamped.
+pub(crate) fn starts_at_zero(info: &MediaInfo, source: &str) -> bool {
+    info.source_uri == source
+        && info.video.is_some()
+        && info.start_time_micros.unwrap_or(0) == 0
+        && info.video_start_micros.unwrap_or(0) == 0
+        && info.variants.is_empty()
+        && info.streams.iter().filter(|s| s.kind == StreamKind::Video).count() == 1
+        && info.streams.iter().filter(|s| s.kind == StreamKind::Audio).count() <= 1
+        && !info.streams.iter().any(|s| s.kind == StreamKind::Subtitle)
+}
+
+pub fn open_when_ready(
+    shared: &Arc<Shared>,
+    source: &str,
+    window: Option<std::sync::mpsc::Receiver<()>>,
+) -> Result<(), String> {
     if formats::extension(source).as_deref() == Some("exr") && Path::new(source).is_file() {
+        if let Some(ready) = window && ready.recv().is_err() {
+            return Ok(());
+        }
         crate::sequence::open(shared, Path::new(source), false);
         return Ok(());
     }
@@ -147,30 +218,12 @@ pub fn open_source(shared: &Arc<Shared>, source: &str) -> Result<(), String> {
         );
         return Ok(());
     }
-    // The engine's load is asynchronous: classify from the extension alone —
-    // exact for images and audio — and let the probe finalize the kind.
-    let kind = formats::classify(source, None);
-    if let Ok(mut current) = shared.kind.lock() {
-        *current = kind;
+    let startup = window.is_some();
+    if let Some(ready) = window && ready.recv().is_err() {
+        return Ok(());
     }
-    if kind == MediaKind::Audio {
-        // The audio path produces no picture, so drop the previous video
-        // frame now or it stays on screen instead of the visualizer.
-        let _ = shared.slot.take();
-        shared.video.clear(&|| shared.wake());
-    }
+    let kind = shared.current_kind();
     shared.wake();
-    // Arm the probe announcement: re-opening the same file must announce
-    // again even though `probed_source` still names it from the last time.
-    if let Ok(mut probed) = shared.probed_source.lock() {
-        probed.clear();
-    }
-    if let Ok(mut playlist) = shared.playlist.lock() {
-        playlist.focus(source);
-    }
-    if let Ok(mut current) = shared.source.lock() {
-        *current = source.to_string();
-    }
     {
         let runtime = shared
             .runtime
@@ -188,24 +241,31 @@ pub fn open_source(shared: &Arc<Shared>, source: &str) -> Result<(), String> {
         runtime
             .set_playback_rate(settings.playback_speed)
             .map_err(|error| format!("Could not change playback speed: {error}"))?;
-        // A seek after the first load flushes the subtitle path; without it the
-        // default subtitle track stays silent until the tracks are reloaded.
-        // Still images have no subtitle or timeline, and the seek would race
-        // the freshly decoded single frame out of the pipeline, so skip it.
-        // Registered library videos resume where they were left off instead
-        // of the beginning.
+        // Never flush away a still image's only frame. Keep the usual
+        // seek for resume, source switches and incomplete startup probes.
         if kind != MediaKind::Image {
             let resume = shared.library.resume_seconds(source);
-            let target = resume.unwrap_or(0.0);
-            runtime
-                .seek(MediaTime::from_micros((target.max(0.0) * 1_000_000.0) as i64), true)
-                .map_err(|error| format!("Could not seek: {error}"))?;
+            let keep_first_frame = startup
+                && resume.is_none()
+                && shared.probed_source.lock().is_ok_and(|path| *path == source)
+                && runtime.media_info().is_some_and(|info| starts_at_zero(&info, source));
+            if !keep_first_frame {
+                let seconds = resume.unwrap_or(0.0).max(0.0);
+                let target = MediaTime::from_micros((seconds * 1_000_000.0) as i64);
+                runtime.seek(target, true)
+                    .map_err(|error| format!("Could not seek: {error}"))?;
+            }
             if let Some(resume) = resume {
                 shared.notify("Resumed", Some(crate::ui::format_time(resume)));
             }
         }
     }
     shared.set_error(None);
+    shared.wake();
+    // Playback is underway before we enumerate and sort adjacent files.
+    if let Ok(mut playlist) = shared.playlist.lock() && shared.current_source() == source {
+        playlist.focus(source);
+    }
     shared.wake();
     drop(switch);
     Ok(())

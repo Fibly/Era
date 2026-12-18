@@ -117,7 +117,10 @@ fn run(shared: &Shared) {
         let display = (shared.sequence.last_fit(), size);
         if last_display != Some(display) {
             last_display = Some(display);
-            window_frame_fit(shared, display_width, display_height);
+            if let Ok(mut pending) = shared.pending_fit.lock() {
+                *pending = Some(size);
+            }
+            shared.wake();
         }
     }
 }

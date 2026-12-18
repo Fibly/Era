@@ -5,6 +5,7 @@ mod app;
 mod audio_meter;
 mod defaults;
 mod formats;
+mod instance;
 mod library;
 mod media_library;
 mod ui;
@@ -19,18 +20,6 @@ mod window_frame;
 
 use state::Shared;
 use std::sync::Arc;
-use windows::Win32::{
-    Foundation::{ERROR_ALREADY_EXISTS, GetLastError, WAIT_OBJECT_0},
-    System::Threading::{
-        CreateEventW, SetEvent, WaitForSingleObject, INFINITE,
-    },
-};
-
-/// Signals a running instance that a media file should open. The running
-/// instance watches the `EraOpenMedia` event and reads the path from
-/// `era-open-request.txt` in the data directory.
-const OPEN_EVENT: &str = "Local\\EraOpenMedia";
-const OPEN_REQUEST_FILE: &str = "era-open-request.txt";
 
 fn data_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("APPDATA").map(|base| std::path::PathBuf::from(base).join("studio.moonshift.era"))
@@ -52,74 +41,31 @@ fn media_arg(argv: &[String]) -> Option<String> {
         })
 }
 
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// When Era is already running, hands the media path to that instance and
-/// returns `true`. Otherwise returns `false` and this process should start.
-fn signal_running_instance(source: &str) -> bool {
-    unsafe {
-        let Ok(event) = CreateEventW(None, false, false, windows::core::PCWSTR(wide(OPEN_EVENT).as_ptr()))
-        else {
-            return false;
-        };
-        // A fresh event means no other instance created it.
-        if GetLastError() != ERROR_ALREADY_EXISTS {
-            return false;
-        }
-        if let Some(dir) = data_dir() {
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = std::fs::write(dir.join(OPEN_REQUEST_FILE), source);
-        }
-        let _ = SetEvent(event);
-        true
-    }
-}
-
-/// Watches for open requests from second launches.
-fn spawn_open_watcher(shared: Arc<Shared>) {
-    std::thread::spawn(move || unsafe {
-        let event = CreateEventW(None, false, false, windows::core::PCWSTR(wide(OPEN_EVENT).as_ptr()))
-            .unwrap_or_default();
-        loop {
-            if WaitForSingleObject(event, INFINITE) != WAIT_OBJECT_0 {
-                return;
-            }
-            let Some(path) = data_dir()
-                .and_then(|dir| std::fs::read_to_string(dir.join(OPEN_REQUEST_FILE)).ok())
-            else {
-                continue;
-            };
-            let path = path.trim().to_string();
-            if path.is_empty() {
-                // A bare second launch just wants the player in front.
-                shared.show_request.store(true, std::sync::atomic::Ordering::Release);
-                shared.wake();
-                continue;
-            }
-            let _ = player::open_source(&shared, &path);
-        }
-    });
-}
-
 fn main() {
     let arg = media_arg(&std::env::args().collect::<Vec<_>>());
-    if signal_running_instance(arg.as_deref().unwrap_or("")) {
+    let instance::Launch::Start(event) = instance::launch(arg.as_deref().unwrap_or("")) else {
         return;
-    }
+    };
 
     let shared = Arc::new(Shared::new(data_dir()));
-    if let Some(source) = arg {
-        let worker = shared.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            let _ = player::open_source(&worker, &source);
-        });
-    }
-    spawn_open_watcher(shared.clone());
+    // Subscribe before a fast local file can finish probing.
     player::spawn_pumps(shared.clone());
     video::spawn_convert_thread(shared.clone());
+    // Probe the initial source while rust-glass creates the renderer. Start
+    // its playback clock only when the window can show the first picture.
+    let mut app = app::EraApp::new(shared.clone());
+    if let Some(source) = arg {
+        let ready = app.startup_signal();
+        let worker = shared.clone();
+        std::thread::spawn(move || {
+            if let Err(error) = player::open_when_ready(&worker, &source, Some(ready)) {
+                worker.set_error(Some(error));
+            }
+        });
+    }
+    if let Some(event) = event {
+        *shared.watcher.lock().unwrap() = Some(instance::Watcher::start(event, &shared));
+    }
 
     let options = rust_glass::Options {
         title: "Era".into(),
@@ -128,8 +74,8 @@ fn main() {
         icon: ui::brand::window_icon(),
         ..Default::default()
     };
-    if let Err(error) = rust_glass::run(options, app::EraApp::new(shared.clone())) {
+    if let Err(error) = rust_glass::run(options, app) {
         eprintln!("Era exited with an error: {error}");
     }
-    player::shutdown(&shared);
+    player::finish_shutdown(&shared);
 }

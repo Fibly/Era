@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::Mutex,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -180,6 +180,7 @@ pub struct LibraryStore {
     thumbs_dir: Option<PathBuf>,
     state: Mutex<Saved>,
     last_save: Mutex<u128>,
+    pending_progress: AtomicBool,
     version: AtomicU64,
 }
 
@@ -194,7 +195,7 @@ impl LibraryStore {
             .unwrap_or_default();
         // Thumbnails extracted by older schemas are smaller than the hero
         // art wants; drop them so they are re-extracted at full width.
-        let mut changed = saved.version < SCHEMA_VERSION;
+        let changed = saved.version < SCHEMA_VERSION;
         if changed {
             for item in saved
                 .series
@@ -207,25 +208,42 @@ impl LibraryStore {
             }
         }
         saved.version = SCHEMA_VERSION;
-        // Folders may have gained or lost episodes since the last launch.
-        for series in &mut saved.series {
-            for entry in &mut series.entries {
-                if rescan(entry) {
-                    changed = true;
-                }
-            }
-        }
         let store = Self {
             path,
             thumbs_dir,
             state: Mutex::new(saved),
             last_save: Mutex::new(0),
+            pending_progress: AtomicBool::new(false),
             version: AtomicU64::new(0),
         };
         if changed {
             store.save();
         }
         store
+    }
+
+    /// Directory reads can block for seconds on a network drive. Scan outside
+    /// the library lock, then merge only folders that are still registered.
+    fn refresh_folders(&self) {
+        let folders: Vec<_> = {
+            let Ok(state) = self.state.lock() else { return };
+            state.series.iter().flat_map(|series| &series.entries)
+                .filter(|entry| entry.kind == EntryKind::Season)
+                .map(|entry| (entry.id.clone(), entry.folder.clone())).collect()
+        };
+        let mut changed = false;
+        for (id, folder) in folders {
+            let files = scan_folder(Path::new(&folder));
+            let Ok(mut state) = self.state.lock() else { return };
+            if let Some(entry) = state.series.iter_mut().flat_map(|series| &mut series.entries)
+                .find(|entry| entry.id == id && entry.folder == folder) {
+                changed |= merge_scan(entry, files);
+            }
+        }
+        if changed {
+            self.bump();
+            self.save();
+        }
     }
 
     /// Bumped on every change the library page redraws for.
@@ -538,13 +556,17 @@ impl LibraryStore {
         let finished = duration > 0.0 && position >= duration * FINISHED_RATIO;
         let now = unix_seconds();
         let entry = state.progress.entry(path.to_string()).or_default();
+        if entry.position == position && entry.duration == duration && entry.finished == finished {
+            return;
+        }
+        self.pending_progress.store(true, Ordering::Release);
         let changed = entry.finished != finished
             || (entry.position - position).abs() > 0.25
-            || now - entry.updated >= 5;
+            || now.saturating_sub(entry.updated) >= 5;
         *entry = Progress { position, duration, updated: now, finished };
         drop(state);
         let last_save = self.last_save.lock().map(|slot| *slot).unwrap_or(0);
-        let save_due = now_millis() - last_save > SAVE_DEBOUNCE_MILLIS;
+        let save_due = now_millis().saturating_sub(last_save) > SAVE_DEBOUNCE_MILLIS;
         if changed && (save_due || finished) {
             self.save();
         }
@@ -693,7 +715,9 @@ impl LibraryStore {
 
     /// Forces a pending progress write, called when playback changes hands.
     pub fn flush(&self) {
-        self.save();
+        if self.pending_progress.load(Ordering::Acquire) {
+            self.save();
+        }
     }
 
     fn save(&self) {
@@ -714,7 +738,9 @@ impl LibraryStore {
         };
         let temp = path.with_extension("json.tmp");
         if std::fs::write(&temp, text).is_ok() {
-            let _ = std::fs::rename(&temp, path);
+            if std::fs::rename(&temp, path).is_ok() {
+                self.pending_progress.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -757,7 +783,10 @@ fn rescan(entry: &mut Entry) -> bool {
     if entry.kind == EntryKind::Movie {
         return false;
     }
-    let scanned = scan_folder(Path::new(&entry.folder));
+    merge_scan(entry, scan_folder(Path::new(&entry.folder)))
+}
+
+fn merge_scan(entry: &mut Entry, scanned: Vec<MediaItem>) -> bool {
     if scanned.is_empty() && entry.items.is_empty() {
         return false;
     }
@@ -955,6 +984,7 @@ pub fn spawn_metadata_worker(shared: std::sync::Arc<crate::state::Shared>) {
         // Failed files are retried on a cooldown a few times per session
         // before being left for the next launch, so a transiently busy or
         // slow file still gets its art without stalling the queue.
+        shared.library.refresh_folders();
         let mut attempts = HashMap::new();
         let mut idle: Option<(u64, Instant)> = None;
         loop {
@@ -1198,6 +1228,24 @@ mod tests {
         attempts.insert(first.clone(), (1, Instant::now() - PROBE_RETRY));
         assert_eq!(store.next_probe(&attempts).unwrap().path, first);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_scan_keeps_saved_progress_and_picks_up_new_files() {
+        let dir = temp_dir("refresh");
+        let first = touch(&dir, "Ep 1.mkv");
+        let store = LibraryStore::load(Some(&dir));
+        store.add_folder(&SeriesTarget::New("Show".into()), EntryKind::Season, dir.to_str().unwrap()).unwrap();
+        store.record_progress(&first, 60.0, 600.0);
+        store.flush();
+        assert!(!store.pending_progress.load(Ordering::Acquire));
+        touch(&dir, "Ep 2.mkv");
+        let loaded = LibraryStore::load(Some(&dir));
+        assert_eq!(loaded.state.lock().unwrap().series[0].entries[0].items.len(), 1);
+        loaded.refresh_folders();
+        assert_eq!(loaded.state.lock().unwrap().series[0].entries[0].items.len(), 2);
+        assert_eq!(loaded.resume_seconds(&first), Some(60.0));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
