@@ -1088,10 +1088,11 @@ fn spawn_time_pump(shared: Arc<Shared>) {
                 advance_playlist(shared.clone(), 1);
             }
             if let Some(time) = time {
-                if let Ok(mut slot) = shared.time.lock() {
+                if let Ok(mut slot) = shared.time.lock() && *slot != time {
                     *slot = time;
+                    drop(slot);
+                    shared.wake();
                 }
-                shared.wake();
             }
         }
     });
@@ -1141,7 +1142,6 @@ fn spawn_subtitle_pump(shared: Arc<Shared>) {
             if let Ok(mut slot) = shared.cue.lock() {
                 *slot = payload;
             }
-            shared.cue_seq.fetch_add(1, Ordering::Release);
             shared.wake();
         }
     });
@@ -1152,11 +1152,7 @@ fn spawn_subtitle_pump(shared: Arc<Shared>) {
 fn spawn_preview_worker(shared: Arc<Shared>) {
     std::thread::spawn(move || {
         let mut thumbnailer: Option<(String, crate::thumbnail::Thumbnailer)> = None;
-        loop {
-            std::thread::sleep(Duration::from_millis(40));
-            let Some((source, seconds)) = shared.preview.take_request() else {
-                continue;
-            };
+        while let Some((source, seconds)) = shared.preview.wait_for_request() {
             let stale = thumbnailer
                 .as_ref()
                 .map(|(cached, _)| cached != &source)
@@ -1171,6 +1167,7 @@ fn spawn_preview_worker(shared: Arc<Shared>) {
             };
             if let Ok(frame) = thumbnailer.frame_at(seconds) {
                 shared.preview.publish(
+                    &source,
                     crate::state::PreviewFrame {
                         seconds,
                         rgba: Arc::new(frame.rgba),

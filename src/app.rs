@@ -164,7 +164,7 @@ impl EraApp {
         if self.video.has_picture() {
             return fit;
         }
-        if self.title.is_empty() {
+        if self.title.is_empty() && !self.settings_open {
             empty_state::draw(ctx, video_area, &self.shared);
         }
         fit
@@ -236,7 +236,10 @@ impl App for EraApp {
             self.toasts.push(toasts::Toast::new(Some(icon), text));
         }
 
-        self.video.sync(ctx, &self.shared.video);
+        let browsing = self.shared.library_open.load(Ordering::Acquire);
+        if !browsing {
+            self.video.sync(ctx, &self.shared.video);
+        }
 
         // Snapshot the shared state this frame draws from.
         self.kind = self.shared.current_kind();
@@ -251,11 +254,11 @@ impl App for EraApp {
         self.cue = self.shared.cue.lock().ok().and_then(|cue| cue.clone());
         self.levels = self.shared.levels.lock().map(|levels| *levels).unwrap_or([0.0; 24]);
         self.sync_settings();
-        self.refresh_library(ctx);
 
         // The library page replaces the player surface entirely: no media
         // shortcuts, no controls, no seek previews while browsing.
-        if self.shared.library_open.load(Ordering::Acquire) {
+        if browsing {
+            self.refresh_library(ctx);
             let screen = ctx.screen;
             let fullscreen_layout = crate::window_frame::fullscreen_layout();
             let title_h = if fullscreen_layout { 0.0 } else { title_bar::HEIGHT };
@@ -282,7 +285,7 @@ impl App for EraApp {
                 } else if self.library_ui.rename_open() {
                     self.library_ui.close_rename();
                 } else {
-                    self.shared.library_open.store(false, Ordering::Release);
+                    self.shared.set_library_open(false);
                 }
             }
             // Thumbnails and progress keep arriving while the page is open.
@@ -290,7 +293,9 @@ impl App for EraApp {
             return;
         }
 
-        self.handle_media_keys(ctx);
+        if !self.settings_open {
+            self.handle_media_keys(ctx);
+        }
 
         let screen = ctx.screen;
         let fullscreen_layout = crate::window_frame::fullscreen_layout();
@@ -322,7 +327,7 @@ impl App for EraApp {
         let quick_open =
             ctx.popup_open(crate::ui::quick_settings_id()) || ctx.popup_open(crate::ui::quick_language_id());
         let recent = ctx.time - self.last_move < CONTROLS_IDLE;
-        let visible = self.pill.wants_visibility(
+        let visible = !self.settings_open && self.pill.wants_visibility(
             pointer.is_some(),
             over_pill,
             quick_open,
@@ -373,13 +378,10 @@ impl App for EraApp {
         }
 
         // Keep frames coming while the controls can hide on their own.
-        if self.controls_visible && !self.playing {
+        if self.controls_visible && !self.playing && recent {
             let since_move = ctx.time - self.last_move;
             let remaining = (CONTROLS_IDLE - since_move).max(0.05);
             ctx.request_repaint_after(Duration::from_secs_f64(remaining));
-        }
-        if self.pill.preview_active {
-            ctx.request_repaint_after(Duration::from_millis(60));
         }
         if self.skip_indicator.active(ctx.time) {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -392,10 +394,13 @@ impl EraApp {
     /// "Continue watching" keeps up with progress recorded during playback.
     fn refresh_library(&mut self, ctx: &mut Context) {
         let version = self.shared.library.version();
-        if version != self.library_seen || ctx.time - self.library_snapshot_at > LIBRARY_REFRESH {
+        let changed = version != self.library_seen || self.library_snapshot_at == 0.0;
+        if changed {
             self.library_seen = version;
-            self.library_snapshot_at = ctx.time;
             self.library_view = self.shared.library.view();
+        }
+        if changed || ctx.time - self.library_snapshot_at > LIBRARY_REFRESH {
+            self.library_snapshot_at = ctx.time;
             self.library_cards = self.shared.library.continue_watching(crate::media_library::CONTINUE_LIMIT);
         }
         if let Some((series, kind, receiver)) = &self.folder_pick {
@@ -424,7 +429,7 @@ impl EraApp {
         for action in actions {
             match action {
                 library_page::Action::Play(path) => {
-                    self.shared.library_open.store(false, Ordering::Release);
+                    self.shared.set_library_open(false);
                     self.open_media(&path);
                 }
                 library_page::Action::PickSeasonFolder { series } => {

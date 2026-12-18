@@ -49,7 +49,9 @@ seeking, and live-tunable glass appearance.
 
 You need Rust 1.90+ (the project pins a recent stable toolchain), a GPU with
 Vulkan or DirectX 12, FFmpeg development libraries for the `ffmpeg-next`
-crate, and LLVM for bindgen. From this directory:
+crate, and LLVM for bindgen. Check out [Photon](https://github.com/moonshift-studio/Photon) with
+[RgbaConverter::convert_owned](https://github.com/moonshift-studio/Photon/pull/1)
+as a sibling folder named `Video Rendering Pipeline`. From this directory:
 
 ```
 cargo build --release

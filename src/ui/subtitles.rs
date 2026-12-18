@@ -4,17 +4,13 @@
 use crate::settings::SubtitleStyle;
 use crate::state::Cue;
 use rust_glass::prelude::*;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-/// Bumped by the subtitle pump whenever the cue changes, so bitmap cues are
-/// re-uploaded exactly once.
-pub static CUE_SEQ: AtomicU64 = AtomicU64::new(0);
+use std::sync::{Arc, Weak};
 
 /// Texture state for the active bitmap cue.
 #[derive(Default)]
 pub struct SubtitleUi {
     image: Option<ImageId>,
-    seq: u64,
+    pixels: Option<Weak<[u8]>>,
 }
 
 impl SubtitleUi {
@@ -37,9 +33,9 @@ impl SubtitleUi {
         }
         let layer = ctx.layer(Id::new("subtitles"), Order::Content);
         if let Some(bitmap) = &cue.bitmap {
-            let seq = CUE_SEQ.load(Ordering::Acquire);
-            if seq != self.seq || self.image.is_none() {
-                self.seq = seq;
+            let pixels = Arc::downgrade(&bitmap.rgba);
+            if self.pixels.as_ref().is_none_or(|old| !old.ptr_eq(&pixels)) {
+                self.pixels = Some(pixels);
                 if let Some(old) = self.image.take() {
                     ctx.remove_image(old);
                 }

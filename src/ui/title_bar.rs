@@ -161,8 +161,7 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
     }
     ui.painter().icon(library_rect.center(), 15.0, Icon::Grid, glyph);
     if library.clicked {
-        shared.library_open.store(!library_open, std::sync::atomic::Ordering::Release);
-        shared.wake();
+        shared.set_library_open(!library_open);
     }
 }
 
