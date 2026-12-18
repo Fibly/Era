@@ -63,7 +63,7 @@ $setupExe = Join-Path $outDir "$($cfg.appName)_$version`_x64-$setupSuffix.exe"
 Write-Host "==> 1/5 Building Era $version" -ForegroundColor Cyan
 Push-Location $root
 try {
-    cargo build --release
+    & (Join-Path $root "scripts/build-player.ps1")
     if ($LASTEXITCODE -ne 0) { throw "Era build failed" }
 } finally { Pop-Location }
 
