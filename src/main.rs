@@ -8,6 +8,7 @@ mod library;
 mod media_library;
 mod ui;
 mod player;
+mod sequence;
 mod settings;
 mod state;
 mod thumbnail;

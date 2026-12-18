@@ -16,57 +16,62 @@ pub fn settings_menu(ctx: &mut Context, shared: &Arc<Shared>, anchor: Rect, open
     rust_glass::widgets::popup::popup(ctx, quick_settings_id(), anchor, 302.0, |ui| {
         let settings = shared.settings.get();
         ui.padded(vec2(12.0, 4.0), |ui| {
-            // Playlist header with the previous and next buttons at its end.
-            ui.horizontal(|ui| {
-                ui.caption("Playlist");
-                ui.horizontal_right(|ui| {
-                    if crate::ui::ghost_button::show_scaled(ui, Icon::Backward, "Previous", 26.0, 15.0)
-                        .clicked()
-                    {
-                        player::advance_playlist(shared.clone(), -1);
-                    }
-                    if crate::ui::ghost_button::show_scaled(ui, Icon::Forward, "Next", 26.0, 15.0)
-                        .clicked()
-                    {
-                        player::advance_playlist(shared.clone(), 1);
-                    }
-                });
-            });
-            let playlist = shared.playlist.lock().map(|p| p.view()).unwrap_or_default();
-            if playlist.items.is_empty() {
-                ui.secondary("Nothing queued yet");
+            if shared.sequence.active() {
+                ui.caption("Image sequence");
+                ui.secondary("Use , and . to step through frames.");
             } else {
-                ScrollArea::new().id("quick-playlist").height(148.0).show(ui, |ui| {
-                    let style = TextStyle::new(12.0).weight(Weight::Medium);
-                    for (index, item) in playlist.items.iter().enumerate() {
-                        let selected = index == playlist.index;
-                        let name = if selected {
-                            format!("▸ {}", item.name)
-                        } else {
-                            item.name.clone()
-                        };
-                        // Plain buttons size to their label; trim long names
-                        // so they end at the padding, not at the popup edge.
-                        let name =
-                            crate::ui::ellipsize(ui.ctx, &name, &style, ui.available_width() - 26.0);
-                        if ui
-                            .add(rust_glass::widgets::button::Button::new(&name).small().plain())
+                // Playlist header with the previous and next buttons at its end.
+                ui.horizontal(|ui| {
+                    ui.caption("Playlist");
+                    ui.horizontal_right(|ui| {
+                        if crate::ui::ghost_button::show_scaled(ui, Icon::Backward, "Previous", 26.0, 15.0)
                             .clicked()
                         {
-                            let worker = shared.clone();
-                            std::thread::spawn(move || {
-                                let _ = player::play_playlist_item(&worker, index);
-                            });
-                            ui.ctx.set_popup(quick_settings_id(), false);
+                            player::advance_playlist(shared.clone(), -1);
                         }
-                    }
+                        if crate::ui::ghost_button::show_scaled(ui, Icon::Forward, "Next", 26.0, 15.0)
+                            .clicked()
+                        {
+                            player::advance_playlist(shared.clone(), 1);
+                        }
+                    });
                 });
-            }
-            ui.separator();
+                let playlist = shared.playlist.lock().map(|p| p.view()).unwrap_or_default();
+                if playlist.items.is_empty() {
+                    ui.secondary("Nothing queued yet");
+                } else {
+                    ScrollArea::new().id("quick-playlist").height(148.0).show(ui, |ui| {
+                        let style = TextStyle::new(12.0).weight(Weight::Medium);
+                        for (index, item) in playlist.items.iter().enumerate() {
+                            let selected = index == playlist.index;
+                            let name = if selected {
+                                format!("▸ {}", item.name)
+                            } else {
+                                item.name.clone()
+                            };
+                            // Plain buttons size to their label; trim long names
+                            // so they end at the padding, not at the popup edge.
+                            let name =
+                                crate::ui::ellipsize(ui.ctx, &name, &style, ui.available_width() - 26.0);
+                            if ui
+                                .add(rust_glass::widgets::button::Button::new(&name).small().plain())
+                                .clicked()
+                            {
+                                let worker = shared.clone();
+                                std::thread::spawn(move || {
+                                    let _ = player::play_playlist_item(&worker, index);
+                                });
+                                ui.ctx.set_popup(quick_settings_id(), false);
+                            }
+                        }
+                    });
+                }
+                ui.separator();
 
-            let mut subtitles = settings.subtitles_enabled;
-            if compact::toggle(ui, &mut subtitles, "Subtitles").changed() {
-                player::set_subtitles_enabled(shared.clone(), subtitles);
+                let mut subtitles = settings.subtitles_enabled;
+                if compact::toggle(ui, &mut subtitles, "Subtitles").changed() {
+                    player::set_subtitles_enabled(shared.clone(), subtitles);
+                }
             }
             let mut dynamic = settings.dynamic_fullscreen;
             if compact::toggle(ui, &mut dynamic, "Dynamic fullscreen").changed() {

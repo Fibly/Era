@@ -55,7 +55,7 @@ pub fn spawn_convert_thread(shared: Arc<Shared>) {
 
 fn run(shared: &Shared) {
     let mut converter: Option<RgbaConverter> = None;
-    let mut last_display: Option<(f64, f64)> = None;
+    let mut last_display = None;
     let mut cleared_for_audio = false;
 
     loop {
@@ -66,6 +66,10 @@ fn run(shared: &Shared) {
         let Some(frame) = shared.slot.take() else {
             continue;
         };
+        if shared.sequence.active() {
+            continue;
+        }
+        let generation = shared.sequence.generation();
         if shared.current_kind() == crate::state::MediaKind::Audio {
             // Hidden surfaces drop frames, so an audio track never leaves the
             // previous video behind.
@@ -103,6 +107,9 @@ fn run(shared: &Shared) {
         };
         match converter.convert(&frame) {
             Ok(rgba) => {
+                if generation != shared.sequence.generation() || shared.sequence.active() {
+                    continue;
+                }
                 let frame = VideoFrame { rgba: rgba.to_vec(), width: out_width, height: out_height };
                 shared.video.push(frame, &|| shared.wake());
             }
@@ -113,8 +120,10 @@ fn run(shared: &Shared) {
 
         // The window follows the video's aspect once per size change.
         let size = (display_width, display_height);
-        if last_display != Some(size) {
-            last_display = Some(size);
+        // A sequence may have changed the window while this worker slept.
+        let display = (shared.sequence.last_fit(), size);
+        if last_display != Some(display) {
+            last_display = Some(display);
             window_frame_fit(shared, display_width, display_height);
         }
     }

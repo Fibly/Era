@@ -160,6 +160,22 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
         ui.painter().fill(library_rect, 0.0, fill);
     }
     ui.painter().icon(library_rect.center(), 15.0, Icon::Grid, glyph);
+    let sequence_rect = Rect::from_min_size(library_rect.min + vec2(42.0, 0.0), library_rect.size());
+    let sequence_id = ui.id.with("sequence");
+    let sequence = ui.interact(sequence_id, sequence_rect, Sense::Click);
+    let label = "Open image sequence";
+    if let Some(node) = ui.access(sequence_id, rust_glass::accessibility::Role::Button, sequence_rect) {
+        node.label(label);
+    }
+    if sequence.hovered {
+        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+        ui.painter().fill(sequence_rect, 0.0, hover_fill);
+        rust_glass::widgets::popup::tooltip(ui.ctx, sequence_id, sequence_rect, label);
+    }
+    ui.painter().icon(sequence_rect.center(), 16.0, Icon::Photo, glyph);
+    if sequence.clicked {
+        crate::sequence::Player::pick(&shared);
+    }
     if library.clicked {
         shared.library_open.store(!library_open, std::sync::atomic::Ordering::Release);
         shared.wake();

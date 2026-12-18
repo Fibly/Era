@@ -35,7 +35,7 @@ seeking, and live-tunable glass appearance.
   motion, and increased contrast map directly onto the rust-glass theme and
   persist in settings.
 - **Settings window** — a sidebar-driven overlay covering Playback,
-  Audio & Subtitles, Subtitle Style, Glass, and Updates.
+  Audio & Subtitles, Subtitle Style, Glass, Image Sequences, and Updates.
 - **Dynamic fullscreen** — hide the title bar while keeping the window at its
   current size and position, so the picture fills the space the frame used;
   or true borderless fullscreen.
@@ -45,15 +45,65 @@ seeking, and live-tunable glass appearance.
 - **Single instance** — launching Era again (for example "Open with" on a
   media file while it runs) hands the file to the running player.
 
+## Image sequences
+
+Use the photo button next to Library or **Settings → Image Sequences →
+Open sequence**. Choose one frame from an EXR, PNG, JPEG, TIFF, BMP, TGA
+or WebP sequence. Era matches the last number in the name and requires
+the same prefix, suffix and extension. Playback starts at the first
+available frame in numeric order and skips gaps. Opening an EXR normally
+shows just that image. Use N and P to browse individual stills in the folder.
+Sequence images are limited to 8192 pixels on either axis and the decoder’s
+allocation limit. Large frames keep their resolution and need more memory.
+
+Click the **fps** button or press **C** over the player for frame rate and
+color controls. Space pauses or resumes. Comma and period step one frame.
+The timeline shows frame positions from 1 to the number of files.
+
+The default is 24 fps. Set the saved rate before opening a sequence. A
+change during playback lasts for that open sequence. At open, Era checks
+the following sources in order and takes the first valid rate from 1 to
+240 fps.
+
+1. Shot files next to the frames. For `shot.0001.exr`, use `shot.info.json`,
+   `shot.json`, `shot.info.txt` or `shot.txt`.
+2. The first frame's EXR `framesPerSecond` attribute.
+3. `sequence.json`, `info.json`, `sequence.txt` or `info.txt` in the frame folder.
+4. The saved default.
+
+Examples include `{"fps":"24000/1001"}` in JSON and `Frame Rate: 25 fps` in
+text. Era ignores malformed sidecars and files larger than 64 KiB.
+
+### OpenColorIO
+
+Use **Choose** to load your own Blender, ACES or other compatible `.ocio`
+file. Leave the associated LUT folders beside it. Choose the input color
+space, display and view for the shot. Era remembers these choices and
+applies them to explicitly opened sequences and EXR stills. The display
+transform runs on floating-point values before conversion to the player's
+8-bit surface. Check the input space when changing productions.
+
+**Clear** removes the selection. With no config, Era assumes linear RGB
+for EXR and converts it to sRGB. Other sequence images keep their encoded
+RGB. No profiles or LUTs ship with Era. If a config or LUT goes missing,
+restore the files, choose another config or clear the selection.
+
 ## Building
 
 You need Rust 1.90+ (the project pins a recent stable toolchain), a GPU with
 Vulkan or DirectX 12, FFmpeg development libraries for the `ffmpeg-next`
-crate, and LLVM for bindgen. From this directory:
+crate, and LLVM for bindgen. Check out
+[Photon](https://github.com/moonshift-studio/Photon) as a sibling directory
+named `Video Rendering Pipeline`. From the Era directory in PowerShell run
 
 ```
-cargo build --release
+./scripts/build-player.ps1
 ```
+
+This release script uses a local Cargo path override under `target` to
+exclude the OCIO crate's internal identity profile, then checks the
+executable. The installer uses the same script. A plain Cargo developer
+build may contain the library's internal raw profile.
 
 The binary lands at `target/release/era.exe`. Run `cargo test` for the unit
 tests (format classification, playlist naming, and the aspect-lock math).
@@ -71,6 +121,7 @@ src/
   ui/              glass overlays: pill, quick menus, settings window,
                    seek preview, subtitles, toasts, visualizer
   state.rs         shared state between the UI, engine and pumps
+  sequence.rs      frame discovery, transport, metadata and display transforms
   player.rs        engine wiring, transport, tracks, fullscreen, pumps
   video.rs         engine frames → RGBA textures, window fitting
   formats.rs       media extensions read from the FFmpeg demuxer registry

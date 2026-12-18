@@ -57,6 +57,10 @@ pub fn quick_language_id() -> Id {
     Id::new("quick.language")
 }
 
+pub fn sequence_settings_id() -> Id {
+    Id::new("quick.sequence")
+}
+
 /// Formats seconds as `mm:ss` or `h:mm:ss`.
 pub fn format_time(seconds: f64) -> String {
     if !seconds.is_finite() || seconds < 0.0 {
