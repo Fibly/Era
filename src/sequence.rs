@@ -4,7 +4,7 @@ pub mod color;
 mod metadata;
 use metadata::Rate;
 
-use crate::state::{MediaKind, PlayerTime, Shared, ToastIcon, VideoFrame, VideoUpdate};
+use crate::state::{MediaKind, PlayerTime, Shared, ToastIcon, VideoFrame};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -549,7 +549,7 @@ mod tests {
         let worker = shared.clone();
         let thread = std::thread::spawn(move || playback.run(&worker, 1, rx));
         let start = Instant::now();
-        while !matches!(shared.video.take(), Some(VideoUpdate::Show(_))) {
+        while !matches!(shared.video.take(), Some(crate::state::VideoUpdate::Show(_))) {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(1));
         }
