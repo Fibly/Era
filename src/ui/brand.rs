@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use zeno::{Fill, Mask, Transform};
 
 const SVG: &str = include_str!("../../icons/Era.svg");
-const PNG: &[u8] = include_bytes!("../../icons/Era.png");
+const PNG: &[u8] = include_bytes!("../../icons/128x128@2x.png");
 const LOGO_HEIGHT: u32 = 384;
 /// The SVG mark is white for Windows icons; light mode uses Era's dark mark.
 const MARK: u32 = 0x232323;
@@ -24,14 +24,14 @@ fn texture() -> &'static Texture {
 }
 
 /// Width divided by height of the Era mark.
-pub fn aspect() -> f32 {
+fn aspect() -> f32 {
     let t = texture();
     t.width as f32 / t.height.max(1) as f32
 }
 
 /// The Era mark's color for the current appearance: dark in light mode and
 /// inverted in dark mode.
-pub fn mark_color(dark: bool) -> Color {
+fn mark_color(dark: bool) -> Color {
     if dark {
         Color::WHITE
     } else {
@@ -41,7 +41,14 @@ pub fn mark_color(dark: bool) -> Color {
 
 /// The Era mark texture as a white alpha mask; tint it with [`mark_color`].
 /// Uploaded once per context.
-pub fn logo(ctx: &mut Context) -> ImageId {
+pub fn logo(ctx: &mut Context) -> (ImageId, f32, Color) {
+    if let Some(Some(custom)) = ctx.try_get::<Option<ImageId>>(Id::new("era.custom-icon")) {
+        return (custom, 1.0, Color::WHITE);
+    }
+    (default_logo(ctx), aspect(), mark_color(ctx.theme.dark))
+}
+
+fn default_logo(ctx: &mut Context) -> ImageId {
     let key = Id::new("era.brand.logo");
     if let Some(image) = ctx.try_get::<ImageId>(key) {
         return image;
@@ -56,27 +63,7 @@ pub fn logo(ctx: &mut Context) -> ImageId {
 pub fn window_icon() -> Option<WindowIcon> {
     let decoded = image::load_from_memory_with_format(PNG, image::ImageFormat::Png).ok()?.to_rgba8();
     let (width, height) = decoded.dimensions();
-    let target_h = 256;
-    if height > target_h {
-        let target_w = (width as u64 * target_h as u64 / height.max(1) as u64).max(1) as u32;
-        let resized = image::imageops::resize(
-            &decoded,
-            target_w,
-            target_h,
-            image::imageops::FilterType::Lanczos3,
-        );
-        Some(WindowIcon {
-            width: target_w,
-            height: target_h,
-            rgba: resized.into_raw(),
-        })
-    } else {
-        Some(WindowIcon {
-            width,
-            height,
-            rgba: decoded.into_raw(),
-        })
-    }
+    Some(WindowIcon { width, height, rgba: decoded.into_raw() })
 }
 
 fn rasterize() -> Texture {

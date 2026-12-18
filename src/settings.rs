@@ -54,11 +54,21 @@ impl SubtitleStyle {
     }
 }
 
+/// Glass buttons have white labels. Keep the chosen hue and saturation,
+/// limiting very bright fills so those labels remain legible.
+pub fn control_accent(rgb: u32) -> rust_glass::Color {
+    use rust_glass::Color;
+    let color = Color::hex(rgb);
+    let gain = 0.5 / color.luma().max(0.5);
+    Color::rgb(color.r * gain, color.g * gain, color.b * gain)
+}
+
 /// How the glass surface is tuned. These map onto the rust-glass theme.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GlassSettings {
     pub dark: bool,
+    pub accent: u32,
     pub glass_tint: f32,
     pub reduce_transparency: bool,
     pub reduce_motion: bool,
@@ -67,7 +77,7 @@ pub struct GlassSettings {
 
 impl Default for GlassSettings {
     fn default() -> Self {
-        Self { dark: true, glass_tint: 0.35, reduce_transparency: false, reduce_motion: false, increase_contrast: false }
+        Self { dark: true, accent: rust_glass::Color::BLUE.to_hex(), glass_tint: 0.35, reduce_transparency: false, reduce_motion: false, increase_contrast: false }
     }
 }
 
@@ -114,6 +124,10 @@ impl SettingsStore {
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
         Self { path, value: Mutex::new(value) }
+    }
+
+    pub fn icon_path(&self) -> Option<std::path::PathBuf> {
+        self.path.as_ref().map(|path| path.with_file_name("custom-icon.ico"))
     }
 
     pub fn get(&self) -> Settings {

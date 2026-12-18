@@ -58,16 +58,16 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
     let layout = ui.layout_text(&title, &st);
     let fade = if active { 0.9 } else { 0.4 };
     let color = ui.surface.text_color().fade(fade);
-    let logo = brand::logo(ui.ctx);
+    let (logo, aspect, logo_color) = brand::logo(ui.ctx);
     let logo_h = 12.0;
-    let logo_w = logo_h * brand::aspect();
+    let logo_w = logo_h * aspect;
     let gap = 6.0;
     let start_x = full.center().x - (logo_w + gap + layout.size.x) * 0.5;
     let logo_rect = Rect::from_min_size(
         vec2(start_x, full.center().y - logo_h * 0.5),
         vec2(logo_w, logo_h),
     );
-    let logo_color = brand::mark_color(dark).fade(fade);
+    let logo_color = logo_color.fade(fade);
     let mut p = ui.painter();
     p.image(logo_rect, 0.0, logo, rect(0.0, 0.0, 1.0, 1.0), logo_color);
     p.text(
