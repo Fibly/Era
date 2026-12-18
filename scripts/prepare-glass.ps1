@@ -8,7 +8,7 @@ if ($glass.version -ne '0.4.0') {
     throw 'Review the rust-glass patches for this version before building.'
 }
 $source = Split-Path -Parent $glass.manifest_path
-$patches = @('glass-startup.patch')
+$patches = @('glass-startup.patch', 'glass-mips.patch')
 $fingerprint = foreach ($name in $patches) {
     (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $name)).Hash
 }
