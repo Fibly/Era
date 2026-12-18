@@ -1,0 +1,72 @@
+--- a/src/gpu/mod.rs
++++ b/src/gpu/mod.rs
+@@ -2038,18 +2038,62 @@
+ /// Box filtered half size image.
+ fn halve(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+-    let mut out = Vec::with_capacity((nw * nh * 4) as usize);
+-    for y in 0..nh {
+-        for x in 0..nw {
+-            let (x0, y0) = ((x * 2).min(w - 1), (y * 2).min(h - 1));
+-            let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
++    let stride = w as usize * 4;
++    let mut out = vec![0; nw as usize * nh as usize * 4];
++    for (y, row) in out.chunks_exact_mut(nw as usize * 4).enumerate() {
++        let start = 2 * y * stride;
++        let next = if h == 1 { start } else { start + stride };
++        let top = &src[start..start + stride];
++        let bottom = &src[next..next + stride];
++        if w == 1 {
+             for c in 0..4 {
+-                let at = |x: u32, y: u32| src[((y * w + x) * 4 + c) as usize] as u32;
+-                out.push(((at(x0, y0) + at(x1, y0) + at(x0, y1) + at(x1, y1) + 2) / 4) as u8);
++                row[c] = (top[c] as u16 + bottom[c] as u16).div_ceil(2) as u8;
++            }
++            continue;
++        }
++        // Two adjacent RGBA pixels per input row. Exact chunks discard the
++        // odd trailing column, just as the floor-sized mip level requires.
++        let pairs = top.chunks_exact(8).zip(bottom.chunks_exact(8));
++        for (pixel, (a, b)) in row.chunks_exact_mut(4).zip(pairs) {
++            for c in 0..4 {
++                let sum = a[c] as u16 + a[c + 4] as u16 + b[c] as u16 + b[c + 4] as u16;
++                pixel[c] = ((sum + 2) / 4) as u8;
+             }
+         }
+     }
+     (nw, nh, out)
++}
++
++#[cfg(test)]
++#[test]
++fn mip_pixels_match_box_filter() {
++    // Exercise uneven edges, narrow images, alpha and every mip level.
++    for width in 1u32..=69 {
++        for height in 1u32..=69 {
++            let mut pixels: Vec<u8> = (0..width * height * 4)
++                .map(|i| i.wrapping_mul(1312319).rotate_right(14) as u8)
++                .collect();
++            let (mut w, mut h) = (width, height);
++            while w > 1 || h > 1 {
++                let (nw, nh, result) = halve(&pixels, w, h);
++                assert_eq!((nw, nh), ((w / 2).max(1), (h / 2).max(1)));
++                for y in 0..nh {
++                    for x in 0..nw {
++                        for c in 0..4 {
++                            let at = |dx: u32, dy: u32| {
++                                let col = (2 * x + dx).min(w - 1);
++                                let row = (2 * y + dy).min(h - 1);
++                                pixels[((row * w + col) * 4 + c) as usize] as u16
++                            };
++                            let sum = at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1);
++                            assert_eq!(result[((y * nw + x) * 4 + c) as usize], ((sum + 2) / 4) as u8);
++                        }
++                    }
++                }
++                (w, h, pixels) = (nw, nh, result);
++            }
++        }
++    }
+ }
+
+ #[cfg(test)]

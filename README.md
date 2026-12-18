@@ -109,6 +109,15 @@ exclude the OCIO crate's internal identity profile, then checks the
 executable. The installer uses the same script. A plain Cargo developer
 build may contain the library's internal raw profile.
 
+For the optimized Windows release, run `./scripts/build-optimized.ps1` in
+PowerShell with Git installed. It applies the version-checked patches in
+`scripts` to private copies of rust-glass and cosmic-text under `target`
+and delegates to `build-player.ps1` when that script is present. The
+release tries hardware Vulkan before normal adapter selection and respects
+`WGPU_BACKEND`. Font discovery and the first font matches run during
+graphics setup. The upload filter preserves the full mip chain. Plain
+Cargo builds use the upstream crates.
+
 The binary lands at `target/release/era.exe`. Run `cargo test` for the unit
 tests (format classification, playlist naming, and the aspect-lock math).
 
