@@ -19,6 +19,7 @@ struct Feedback {
     direction: i8,
     text: String,
     born: f64,
+    last_skip: f64,
 }
 
 #[derive(Default)]
@@ -46,17 +47,25 @@ impl SkipIndicator {
             SkipKind::Frames if amount == 1 => "frame",
             SkipKind::Frames => "frames",
         };
+        // Key repeat should extend a visible indicator, not restart it at zero.
+        let direction = delta.signum() as i8;
+        let born = self
+            .feedback
+            .as_ref()
+            .filter(|last| last.direction == direction && now - last.last_skip <= f64::from(HOLD))
+            .map_or(now, |last| last.born);
         self.feedback = Some(Feedback {
-            direction: delta.signum() as i8,
+            direction,
             text: format!("{amount} {unit}"),
-            born: now,
+            born,
+            last_skip: now,
         });
     }
 
     pub fn active(&self, now: f64) -> bool {
         self.feedback
             .as_ref()
-            .is_some_and(|feedback| now - feedback.born < f64::from(HOLD + FADE_OUT))
+            .is_some_and(|feedback| now - feedback.last_skip < f64::from(HOLD + FADE_OUT))
     }
 
     pub fn draw(&mut self, ctx: &mut Context, area: Rect) {
@@ -64,7 +73,7 @@ impl SkipIndicator {
         if self
             .feedback
             .as_ref()
-            .is_some_and(|feedback| now - feedback.born >= f64::from(HOLD + FADE_OUT))
+            .is_some_and(|feedback| now - feedback.last_skip >= f64::from(HOLD + FADE_OUT))
         {
             self.feedback = None;
         }
@@ -72,12 +81,13 @@ impl SkipIndicator {
             return;
         };
         let age = (now - feedback.born) as f32;
+        let since_skip = (now - feedback.last_skip) as f32;
         let presence = if age < FADE_IN {
             age / FADE_IN
-        } else if age <= HOLD {
+        } else if since_skip <= HOLD {
             1.0
         } else {
-            1.0 - (age - HOLD) / FADE_OUT
+            1.0 - (since_skip - HOLD) / FADE_OUT
         };
         let presence = presence.clamp(0.0, 1.0);
         if presence <= 0.001 {
@@ -87,14 +97,22 @@ impl SkipIndicator {
         let style = TextStyle::new(17.0).weight(Weight::Semibold);
         let layout = ctx.text.layout(&feedback.text, &style);
         let cy = area.center().y;
-        let slide = (1.0 - eased) * 12.0;
+        let slide = if ctx.theme.reduce_motion {
+            0.0
+        } else {
+            (1.0 - eased) * 12.0
+        };
         let backward = feedback.direction < 0;
         let icon_center_x = if backward {
             area.min.x + EDGE - slide
         } else {
             area.max.x - EDGE + slide
         };
-        let icon = if backward { Icon::Backward } else { Icon::Forward };
+        let icon = if backward {
+            Icon::Backward
+        } else {
+            Icon::Forward
+        };
         let text_x = if backward {
             icon_center_x + ICON_SIZE * 0.5 + GAP
         } else {

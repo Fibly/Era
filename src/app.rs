@@ -384,9 +384,8 @@ impl App for EraApp {
         language_anchor.max.y = clear.min(language_anchor.max.y);
         quick_menu::language_menu(ctx, &self.shared, language_anchor);
 
-        if self.pill.preview_active && let Some(frame) = self.shared.preview.peek() {
-            self.preview_ui.draw(ctx, self.pill.slider_rect, frame.seconds, &frame);
-        }
+        let preview = if self.pill.preview_active { self.shared.preview.peek() } else { None };
+        self.preview_ui.draw(ctx, self.pill.slider_rect, preview);
 
         if self.settings_open {
             settings_window::draw(ctx, screen, &self.shared, &mut self.settings_open, &mut self.settings_pane,

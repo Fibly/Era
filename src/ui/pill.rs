@@ -77,12 +77,13 @@ pub fn rect_for(screen: Rect) -> Rect {
 /// Draws the pill with slide/fade animation and dispatches to the content
 /// for the current media kind. Returns the pill rect actually drawn.
 pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, state: &mut PillState, kind: MediaKind, playing: bool, position: f64, duration: f64, title: &str, visible: bool) {
-    let offset = ctx.animate(
-        Id::new("pill.offset"),
-        if visible { 0.0 } else { HEIGHT + 12.0 },
-        Tuning::SMOOTH,
-    );
-    let presence = ctx.animate_bool(Id::new("pill.presence"), visible, Tuning::SMOOTH);
+    // Use one spring for both the glass and its contents.
+    let presence = ctx.animate_bool(Id::new("pill.presence"), visible, Tuning::SMOOTH).clamp(0.0, 1.0);
+    let offset = if ctx.theme.reduce_motion { 0.0 } else { (1.0 - presence) * (HEIGHT + 12.0) };
+    if (presence <= 0.002 || kind == MediaKind::Image) && state.preview_active {
+        state.preview_active = false;
+        shared.preview.clear();
+    }
     if presence <= 0.002 {
         return;
     }
@@ -141,7 +142,7 @@ fn image_controls(ui: &mut Ui, shared: &Arc<Shared>, state: &mut PillState) {
                     player::advance_playlist(shared.clone(), 1);
                 }
             });
-            settings_button(ui, shared, state);
+            settings_button(ui, state);
             fullscreen_button(ui, shared);
         });
     });
@@ -288,7 +289,7 @@ fn media_controls(
                     rust_glass::widgets::popup::tooltip(ui.ctx, response.id, response.rect, "Frame rate and color settings (C)");
                 }
                 toggle_menu_button(&response, ui, id);
-                settings_button(ui, shared, state);
+                settings_button(ui, state);
                 fullscreen_button(ui, shared);
                 return;
             }
@@ -321,7 +322,7 @@ fn media_controls(
             );
             // Always allocated so the measured cluster width stays exact;
             // at rest it is zero points wide.
-            let width = expanded * VOLUME_EXPANDED;
+            let width = expanded.clamp(0.0, 1.0) * VOLUME_EXPANDED;
             let rect = ui.allocate(vec2(width, 28.0));
             let id = Id::new("volume.slider");
             let response = ui.interact(id, rect, Sense::Drag);
@@ -363,8 +364,15 @@ fn media_controls(
                 shared.settings.update(|settings| settings.volume = value);
                 shared.bump_settings();
             }
-            state.volume_hover = volume_button.hovered || response.hovered;
-
+            // Keep the slider open as the pointer crosses the gap between controls.
+            let over_volume = ui.ctx.input.pointer.is_some_and(|point| {
+                expanded > 0.01 && volume_button.rect.union(rect).contains(point)
+            });
+            let hovered = volume_button.hovered || response.hovered || over_volume;
+            if hovered != state.volume_hover {
+                state.volume_hover = hovered;
+                ui.ctx.request_repaint();
+            }
 
             let language = ghost_button::show_custom(
                 ui,
@@ -374,7 +382,7 @@ fn media_controls(
             );
             state.lang_rect = language.rect;
             toggle_menu_button(&language, ui, crate::ui::quick_language_id());
-            settings_button(ui, shared, state);
+            settings_button(ui, state);
             if fullscreen {
                 fullscreen_button(ui, shared);
             }
@@ -397,8 +405,10 @@ fn draw_timestamp(ui: &mut Ui, seconds: f64, fps: Option<f64>) {
 /// Asks the thumbnail worker for the frame under the pointer.
 fn update_preview_request(shared: &Arc<Shared>, state: &mut PillState, response: Option<Response>) {
     let Some(response) = response else {
-        state.preview_active = false;
-        shared.preview.clear();
+        if state.preview_active {
+            state.preview_active = false;
+            shared.preview.clear();
+        }
         return;
     };
     let duration = {
@@ -416,7 +426,7 @@ fn update_preview_request(shared: &Arc<Shared>, state: &mut PillState, response:
             let source = shared.current_source();
             shared.preview.request(&source, bucket);
         }
-    } else {
+    } else if state.preview_active {
         state.preview_active = false;
         shared.preview.clear();
     }
@@ -429,6 +439,7 @@ fn draw_volume_track(ui: &mut Ui, rect: Rect, value: f32) {
     let strong = ui.surface.strong_fill_color();
     let thumb_color = ui.surface.thumb_color();
     let mut painter = ui.painter();
+    painter.opacity *= (rect.width() / 20.0).min(1.0);
     painter.fill(track, Corner::Circular(track_h), strong);
     let fill = Rect {
         min: track.min,
@@ -453,11 +464,11 @@ fn apply_volume(shared: &Arc<Shared>, state: &PillState, value: f32) {
     }
 }
 
-    fn settings_button(ui: &mut Ui, _shared: &Arc<Shared>, state: &mut PillState) {
-        let response = ghost_button::show(ui, Icon::Gear, "Settings");
-        state.gear_rect = response.rect;
-        toggle_menu_button(&response, ui, crate::ui::quick_settings_id());
-    }
+fn settings_button(ui: &mut Ui, state: &mut PillState) {
+    let response = ghost_button::show(ui, Icon::Gear, "Settings");
+    state.gear_rect = response.rect;
+    toggle_menu_button(&response, ui, crate::ui::quick_settings_id());
+}
 
 /// Toggles the menu `id` from the state it had when the pointer went down on
 /// the button. The popup closes on a press outside itself, which is exactly

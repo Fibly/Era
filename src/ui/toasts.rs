@@ -15,12 +15,17 @@ pub struct Toast {
     pub text: String,
     pub icon: Option<Icon>,
     born: Option<f64>,
-    key: u64,
+    key: Option<Id>,
 }
 
 impl Toast {
     pub fn new(icon: Option<Icon>, text: impl Into<String>) -> Self {
-        Self { text: text.into(), icon, born: None, key: 0 }
+        Self {
+            text: text.into(),
+            icon,
+            born: None,
+            key: None,
+        }
     }
 }
 
@@ -33,35 +38,69 @@ pub fn draw(ctx: &mut Context, screen: Rect, top: f32, list: &mut Vec<Toast>) {
     }
     for (i, t) in list.iter_mut().enumerate() {
         let born = *t.born.get_or_insert(now);
-        t.key = Id::new(("era-toast", born.to_bits(), i)).0;
+        // Keep the spring when an earlier toast leaves the stack.
+        let id = *t
+            .key
+            .get_or_insert_with(|| Id::new(("era-toast", born.to_bits(), i)));
         let age = now - born;
         let show = age < SHOW;
-        let k = ctx.animate_bool(Id::new(t.key), show, Tuning::new(0.46, 0.70));
-        if k < 0.01 && !show {
+        // A default spring jumps to its first target. Start at a drop instead.
+        let motion = id.with("presence");
+        if ctx.try_get::<Spring>(motion).is_none() {
+            ctx.set(motion, Spring::new(0.0));
+        }
+        let presence = ctx
+            .animate_bool(motion, show, Tuning::new(0.46, 0.70))
+            .clamp(0.0, 1.0);
+        let scale = if ctx.theme.reduce_motion {
+            1.0
+        } else {
+            presence
+        };
+        if presence < 0.01 && !show {
             continue;
         }
-        let measure = ctx.measure(&t.text, 14.0, Weight::Semibold);
-        let iw = if t.icon.is_some() { 28.0 } else { 0.0 };
-        let full = vec2(measure.x + iw + 40.0, 46.0);
-        // Grows out of a small drop below the title bar.
-        let size = vec2(lerp(46.0, full.x, k), lerp(34.0, full.y, (k * 1.1).min(1.1)));
-        let cy = top + 14.0 + ROW * i as f32 + 23.0 - (1.0 - k) * 18.0;
-        let r = Rect::from_center_size(vec2(screen.center().x, cy), size.max(Vec2::splat(8.0)));
-        let (text, icon) = (t.text.clone(), t.icon);
-        Panel::new(t.key, r)
-            .corner(Corner::Capsule)
-            .padding(0.0)
-            .adaptive()
-            .order(Order::Toast)
-            .show(ctx, |ui| {
-                let c = ui.surface.text_color().fade(k);
-                let layout = ui.layout_text(&text, &TextStyle::new(14.0).weight(Weight::Semibold));
-                let mut p = ui.painter();
-                if let Some(icon) = icon {
-                    p.icon(vec2(r.min.x + 20.0, r.center().y), 19.0, icon, c);
-                }
-                p.text(vec2(r.min.x + 20.0 + iw, r.center().y - layout.size.y * 0.5), &layout, c);
-            });
+        let icon_space = if t.icon.is_some() { 28.0 } else { 0.0 };
+        let style = TextStyle::new(14.0).weight(Weight::Semibold);
+        let label = crate::ui::ellipsize(ctx, &t.text, &style, screen.width() - icon_space - 72.0);
+        let layout = ctx.text.layout(&label, &style);
+        let content = layout.size.x + icon_space;
+        let size = vec2(lerp(46.0, content + 40.0, scale), lerp(34.0, 46.0, scale));
+        let row = ctx.animate(id.with("row"), ROW * i as f32, Tuning::SMOOTH);
+        let cy = top + row + 37.0 - (1.0 - scale) * 18.0;
+        let r =
+            Rect::from_center_size(vec2(screen.center().x, cy), size).snap(ctx.pixels_per_point);
+        let layer = ctx.layer(id, Order::Toast);
+        let opacity = if ctx.theme.reduce_motion {
+            presence
+        } else {
+            (presence * 4.0).min(1.0)
+        };
+        let mut glass = Glass::new(r, Corner::Capsule, ctx.theme.thick).presence(opacity);
+        let color = ctx
+            .prepare_glass(id.with("glass"), &mut glass, true)
+            .surface()
+            .text_color();
+        let mut p = ctx.painter(layer, Rect::EVERYTHING);
+        p.glass(&glass);
+        // Scale the whole row about the capsule center, including the gap.
+        // Anchoring full-size glyphs to the moving left edge makes them spill out.
+        let center = r.center();
+        let left = -content * 0.5;
+        let mask = p.add_mask(r, Corner::Capsule, false, Default::default());
+        p.with_mask(mask, |p| {
+            let color = color.fade(opacity);
+            if let Some(icon) = t.icon {
+                p.icon(
+                    center + vec2((left + 9.5) * scale, 0.0),
+                    19.0 * scale,
+                    icon,
+                    color,
+                );
+            }
+            let pos = center + vec2(left + icon_space, -layout.size.y * 0.5);
+            p.text_scaled(pos, &layout, color, scale, center);
+        });
         if show {
             // Wake for the moment the toast starts hiding.
             ctx.request_repaint_after(std::time::Duration::from_secs_f64((SHOW - age).max(0.001)));
