@@ -23,6 +23,7 @@ pub struct PillState {
     pub rect: Rect,
     pub slider_rect: Rect,
     pub gear_rect: Rect,
+    pub sequence_rect: Rect,
     pub lang_rect: Rect,
     pub scrub: Option<f32>,
     pub pending_seek: Option<PendingSeek>,
@@ -183,7 +184,16 @@ fn media_controls(
     duration: f64,
     title: &str,
 ) {
-    let position = if state.pending_seek.is_some() {
+    let sequence = shared.sequence.active();
+    let multiframe = shared.sequence.multiframe();
+    let fps = sequence.then(|| {
+        shared.sequence.rate()
+            .map_or_else(|| shared.settings.get().sequence.fps, |rate| rate.fps)
+            .clamp(1.0, 240.0)
+    });
+    let step = fps.map_or(0.1, |fps| 1.0 / fps);
+    let end = if sequence { (duration - step).max(0.0) } else { duration };
+    let position = if state.pending_seek.is_some() && !sequence {
         shared.time.lock().map(|time| time.position).unwrap_or(position)
     } else {
         position
@@ -203,18 +213,18 @@ fn media_controls(
     ui.horizontal(|ui| {
         // Transport.
         ui.add_enabled(has_source, |ui| {
-            if ghost_button::show(ui, Icon::Backward, "Previous video").clicked() {
+            if ghost_button::show(ui, Icon::Backward, if multiframe { "Previous frame" } else { "Previous file" }).clicked() {
                 player::advance_playlist(shared.clone(), -1);
             }
         });
-        ui.add_enabled(has_source, |ui| {
+        ui.add_enabled(has_source && (!sequence || multiframe), |ui| {
             let icon = if playing { Icon::Pause } else { Icon::Play };
             if ui.add(Button::icon_only(icon).prominent()).clicked() {
                 let _ = player::toggle_playback(shared);
             }
         });
         ui.add_enabled(has_source, |ui| {
-            if ghost_button::show(ui, Icon::Forward, "Next video").clicked() {
+            if ghost_button::show(ui, Icon::Forward, if multiframe { "Next frame" } else { "Next file" }).clicked() {
                 player::advance_playlist(shared.clone(), 1);
             }
         });
@@ -223,22 +233,29 @@ fn media_controls(
         // settings and fullscreen — is one measured cluster, so the timeline
         // spans exactly the rest and nothing overflows the padding, even
         // while the volume slider expands.
-        draw_timestamp(ui, f64::from(shown_position));
+        draw_timestamp(ui, f64::from(shown_position), fps);
         let cluster = trailing_width(ui, "pill.media-cluster");
         let slider_width = (ui.available_width() - GAP - GAP - cluster).max(40.0);
 
-        ui.add_enabled(has_source && duration > 0.0, |ui| {
+        ui.add_enabled(has_source && end > 0.0, |ui| {
             let mut value = shown_position;
             let response = ui.add(
-                Slider::new(&mut value, 0.0..=(duration.max(0.1) as f32))
+                Slider::new(&mut value, 0.0..=(end.max(step) as f32))
                     .width(slider_width)
-                    .step(0.1)
+                    .step(step as f32)
                     .scale(0.8),
             );
             if response.changed {
                 state.scrub = Some(value);
             }
-            if response.released && let Some(target) = state.scrub.take() {
+            state.timeline_focused = response.focused;
+            state.slider_rect = response.rect;
+            let commit = response.released || (response.changed && !response.held);
+            if commit && let Some(target) = state.scrub.take() {
+                if sequence {
+                    let _ = player::seek_media(shared, target.into());
+                    return;
+                }
                 let done = Arc::new(AtomicBool::new(false));
                 state.pending_seek = Some(PendingSeek {
                     target,
@@ -255,13 +272,26 @@ fn media_controls(
                     worker.wake();
                 });
             }
-            state.timeline_focused = response.focused;
-            state.slider_rect = response.rect;
             slider_response = Some(response);
         });
         store_trailing(ui, "pill.media-cluster", |ui| {
-            draw_timestamp(ui, duration);
+            draw_timestamp(ui, end, fps);
 
+            if let Some(fps) = fps {
+                let rate = format!("{fps:.3}");
+                let label = format!("{} fps", rate.trim_end_matches('0').trim_end_matches('.'));
+                let id = crate::ui::sequence_settings_id();
+                let button = Button::new(&label).icon(Icon::Palette).small().selected(ui.ctx.popup_open(id));
+                let response = ui.add(button);
+                state.sequence_rect = response.rect;
+                if response.hovered && !ui.ctx.popup_open(id) {
+                    rust_glass::widgets::popup::tooltip(ui.ctx, response.id, response.rect, "Frame rate and color settings (C)");
+                }
+                toggle_menu_button(&response, ui, id);
+                settings_button(ui, shared, state);
+                fullscreen_button(ui, shared);
+                return;
+            }
             // Volume: mute button and a slider that expands on hover.
             let volume = shared.settings.get().volume;
             let muted = state.muted || volume <= 0.001;
@@ -350,11 +380,14 @@ fn media_controls(
             }
         });
     });
-    update_preview_request(shared, state, slider_response);
+    update_preview_request(shared, state, if sequence { None } else { slider_response });
 }
 
-fn draw_timestamp(ui: &mut Ui, seconds: f64) {
-    let text = format_time(seconds);
+fn draw_timestamp(ui: &mut Ui, seconds: f64, fps: Option<f64>) {
+    let text = match fps {
+        Some(fps) => format!("{}", (seconds * fps).round() as usize + 1),
+        None => format_time(seconds),
+    };
     let layout = ui.layout_text(&text, &TextStyle::new(12.0));
     let rect = ui.allocate(vec2(TIMESTAMP_WIDTH, layout.size.y));
     let color = ui.surface.text_color().fade(0.75);

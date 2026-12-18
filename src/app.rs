@@ -28,6 +28,7 @@ pub struct EraApp {
     pill: pill::PillState,
     settings_open: bool,
     settings_pane: usize,
+    sequence_panel: settings_window::SequencePanel,
     last_move: f64,
     controls_visible: bool,
     settings_seen: u64,
@@ -61,6 +62,7 @@ impl EraApp {
             pill: pill::PillState::default(),
             settings_open: false,
             settings_pane: 0,
+            sequence_panel: Default::default(),
             last_move: 0.0,
             controls_visible: true,
             settings_seen: 0,
@@ -236,6 +238,10 @@ impl App for EraApp {
             self.toasts.push(toasts::Toast::new(Some(icon), text));
         }
 
+        self.sequence_panel.sync(&self.shared);
+        if let Some((width, height)) = self.shared.pending_fit.lock().ok().and_then(|mut fit| fit.take()) {
+            crate::video::window_frame_fit(&self.shared, width, height);
+        }
         self.video.sync(ctx, &self.shared.video);
 
         // Snapshot the shared state this frame draws from.
@@ -319,16 +325,28 @@ impl App for EraApp {
         }
         let pointer = ctx.input.pointer;
         let over_pill = pointer.is_some_and(|p| self.pill.rect.contains(p));
+        let sequence_popup = crate::ui::sequence_settings_id();
+        let opened = self.shared.sequence.show_controls.swap(false, Ordering::AcqRel);
+        if opened {
+            self.last_move = ctx.time;
+            self.pill.scrub = None;
+            self.pill.pending_seek = None;
+        }
+        if !self.settings_open && self.shared.sequence.active() && ctx.input.take_key(Key::Char('c')) {
+            ctx.toggle_popup(sequence_popup);
+        }
         let quick_open =
             ctx.popup_open(crate::ui::quick_settings_id()) || ctx.popup_open(crate::ui::quick_language_id());
         let recent = ctx.time - self.last_move < CONTROLS_IDLE;
-        let visible = self.pill.wants_visibility(
-            pointer.is_some(),
-            over_pill,
-            quick_open,
-            recent,
-            self.pill.timeline_active(),
-        );
+        let visible = !self.settings_open
+            && (ctx.popup_open(sequence_popup)
+                || self.pill.wants_visibility(
+                    pointer.is_some(),
+                    over_pill,
+                    quick_open,
+                    recent,
+                    self.pill.timeline_active(),
+                ));
         self.controls_visible = visible;
         pill::draw(
             ctx,
@@ -351,6 +369,11 @@ impl App for EraApp {
         settings_anchor.max.y = clear.min(settings_anchor.max.y);
         quick_menu::settings_menu(ctx, &self.shared, settings_anchor, &mut self.settings_open);
 
+        let mut sequence_anchor = self.pill.sequence_rect;
+        sequence_anchor.min.y = clear.min(sequence_anchor.min.y);
+        sequence_anchor.max.y = clear.min(sequence_anchor.max.y);
+        self.sequence_panel.quick_sequence(ctx, sequence_anchor, &self.shared);
+
         let mut language_anchor = self.pill.lang_rect;
         language_anchor.min.y = clear.min(language_anchor.min.y);
         language_anchor.max.y = clear.min(language_anchor.max.y);
@@ -361,7 +384,8 @@ impl App for EraApp {
         }
 
         if self.settings_open {
-            settings_window::draw(ctx, screen, &self.shared, &mut self.settings_open, &mut self.settings_pane);
+            settings_window::draw(ctx, screen, &self.shared, &mut self.settings_open, &mut self.settings_pane,
+                &mut self.sequence_panel);
         }
 
         // Escape closes the settings overlay, then leaves dynamic fullscreen.
@@ -521,3 +545,6 @@ impl EraApp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

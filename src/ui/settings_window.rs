@@ -1,6 +1,6 @@
 //! The settings overlay: a glass panel with a macOS-style sidebar of icon
 //! tiles and scrolling panes (Playback, Audio & Subtitles, Subtitle Style,
-//! Glass, Updates) grouped in cards with headers above them.
+//! Glass, Image Sequences, Updates) grouped in cards with headers above them.
 
 use crate::player;
 use crate::state::Shared;
@@ -9,12 +9,37 @@ use rust_glass::accessibility::Role;
 use rust_glass::prelude::*;
 use std::sync::Arc;
 
+mod sequences;
+
+#[derive(Default)]
+pub struct SequencePanel {
+    options: sequences::Sequences,
+}
+
+impl SequencePanel {
+    pub fn sync(&mut self, shared: &Shared) {
+        self.options.sync(shared);
+    }
+
+    pub fn quick_sequence(&mut self, ctx: &mut Context, anchor: Rect, shared: &Arc<Shared>) {
+        let id = crate::ui::sequence_settings_id();
+        if !shared.sequence.active() && ctx.popup_open(id) {
+            ctx.set_popup(id, false);
+        }
+        popup(ctx, id, anchor, 454.0, |ui| {
+            ui.padded(vec2(8.0, 4.0), |ui| {
+                self.options.draw(ui, shared, None);
+            });
+        });
+    }
+}
+
 const WIDTH: f32 = 720.0;
 const HEIGHT: f32 = 520.0;
 const SIDEBAR_WIDTH: f32 = 200.0;
 
 /// Draws the settings overlay when `open`; clicking outside closes it.
-pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, open: &mut bool, pane: &mut usize) {
+pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, open: &mut bool, pane: &mut usize, panel: &mut SequencePanel) {
     // Scrim catches clicks outside the panel and closes the window.
     let scrim = ctx.layer(Id::new("settings-scrim"), Order::Window);
     ctx.painter(scrim, Rect::EVERYTHING)
@@ -67,11 +92,12 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, open: &mut bo
         ui.painter().fill(sidebar, 18.0, side_fill);
         ui.painter().stroke(sidebar, 18.0, 0.5, separator);
         let heading_h = 64.0;
-        let pane_names: [(Icon, &str); 5] = [
+        let pane_names = [
             (Icon::Sliders, "Playback"),
             (Icon::Music, "Audio & Subtitles"),
             (Icon::Palette, "Subtitle Style"),
             (Icon::Layers, "Glass"),
+            (Icon::Photo, "Image Sequences"),
             (Icon::Download, "Updates"),
         ];
         ui.in_rect("sidebar", sidebar, |ui| {
@@ -96,12 +122,13 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, open: &mut bo
                 vec2(content.min.x + 24.0, content.min.y + heading_h),
                 vec2(content.width() - 48.0, content.height() - heading_h - 16.0),
             );
-            ui.in_rect("pane", body, |ui| {
+            ui.in_rect(("pane", *pane), body, |ui| {
                 ScrollArea::new().id("settings-scroll").show(ui, |ui| match *pane {
                     0 => playback_pane(ui, &shared),
                     1 => tracks_pane(ui, &shared),
                     2 => subtitle_style_pane(ui, &shared),
                     3 => glass_pane(ui, &shared),
+                    4 => panel.options.draw(ui, &shared, Some(open)),
                     _ => updates_pane(ui, &shared),
                 });
             });
