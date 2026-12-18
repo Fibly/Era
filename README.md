@@ -45,6 +45,10 @@ seeking, and live-tunable glass appearance.
 - **Single instance** — launching Era again (for example "Open with" on a
   media file while it runs) hands the file to the running player.
 
+## Keep on top
+
+Use the pin beside Minimize or the switch under **Settings → Glass** to keep this window on top until you unpin or quit.
+
 ## Building
 
 You need Rust 1.90+ (the project pins a recent stable toolchain), a GPU with

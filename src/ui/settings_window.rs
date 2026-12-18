@@ -363,7 +363,14 @@ fn commit_style(shared: &Arc<Shared>, style: crate::settings::SubtitleStyle) {
 }
 
 fn glass_pane(ui: &mut Ui, shared: &Arc<Shared>) {
-    group(ui, "Appearance", |ui| {
+    group(ui, "Window", |ui| {
+        let mut pinned = player::pinned(shared);
+        SettingsRow::new("Keep on top").show(ui, |ui| {
+            if compact::switch(ui, &mut pinned).changed() {
+                player::set_pinned(shared, pinned);
+            }
+        });
+        ui.separator();
         let mut dark = shared.settings.get().glass.dark;
         SettingsRow::new("Dark appearance").show(ui, |ui| {
             if compact::switch(ui, &mut dark).changed() {
