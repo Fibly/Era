@@ -1,0 +1,160 @@
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -15,6 +15,8 @@
+ use winit::window::Theme as WinitTheme;
+ use winit::window::{CursorIcon, Window, WindowId};
+
++use cosmic_text::fontdb;
++use crate::text::TextEngine;
+ use crate::color::Color;
+ use crate::context::{Context, Cursor, HostCommand, Waker};
+ use crate::geometry::{Rect, vec2};
+@@ -234,6 +236,7 @@
+ struct Host<A: App> {
+     app: A,
+     ctx: Context,
++    fonts: Option<std::thread::JoinHandle<fontdb::Database>>,
+     options: Options,
+     live: Option<Live>,
+     proxy: EventLoopProxy<HostEvent>,
+@@ -260,9 +263,17 @@
+ pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
+     let start = Instant::now();
+     let el = EventLoop::<HostEvent>::with_user_event().build().map_err(|e| e.to_string())?;
++    // Scan fonts while the main thread initializes the window and GPU.
++    // Only the font database crosses threads. Layout stays on the UI thread.
++    let fonts = std::thread::spawn(|| {
++        let mut db = fontdb::Database::new();
++        db.load_system_fonts();
++        db
++    });
+     let mut host = Host {
+         app,
+-        ctx: Context::new(),
++        ctx: Context::with_text(TextEngine::with_fonts(fontdb::Database::new())),
++        fonts: Some(fonts),
+         options,
+         live: None,
+         proxy: el.create_proxy(),
+@@ -313,9 +324,28 @@
+         // Must exist before the window is shown.
+         let access = accesskit_winit::Adapter::with_event_loop_proxy(el, &window, self.proxy.clone());
+         fit_on_screen(&window);
+-        let instance = Gpu::instance();
+-        let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+-        let gpu = Gpu::new(instance, Some(&surface), o.low_power)?;
++        // Probing DX12 as well as Vulkan is expensive on Windows. Keep
++        // explicit backend choices and fall back if Vulkan cannot present.
++        let connect = |backends| {
++            let instance = Gpu::instance_for(backends);
++            let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
++            let gpu = Gpu::new(instance, Some(&surface), o.low_power)?;
++            Ok::<_, String>((gpu, surface))
++        };
++        let (gpu, surface) = if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
++            // A software Vulkan adapter must not hide a hardware DX12 device.
++            use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
++            match connect(wgpu::Backends::VULKAN) {
++                Ok((gpu, surface))
++                    if matches!(gpu.adapter.get_info().device_type, IntegratedGpu | DiscreteGpu) =>
++                {
++                    (gpu, surface)
++                }
++                _ => connect(wgpu::Backends::PRIMARY)?,
++            }
++        } else {
++            connect(wgpu::Backends::PRIMARY)?
++        };
+         let caps = surface.get_capabilities(&gpu.adapter);
+         let format = caps
+             .formats
+@@ -323,6 +353,8 @@
+             .copied()
+             .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+             .unwrap_or(caps.formats[0]);
++        // Apply custom chrome before sizing the first swapchain.
++        self.app.window_created(&window);
+         let size = window.inner_size();
+         let mut config = surface
+             .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
+@@ -333,6 +365,10 @@
+         config.desired_maximum_frame_latency = 1;
+         surface.configure(&gpu.device, &config);
+         let renderer = Renderer::new(&gpu, format);
++        if let Some(fonts) = self.fonts.take() {
++            let db = fonts.join().map_err(|_| "font discovery failed")?;
++            self.ctx.text = TextEngine::with_fonts(db);
++        }
+         log::info!("rendering on {}", gpu.describe());
+         Ok(Live { window, gpu, surface, config, renderer, cursor: Cursor::Default, access, ime: None })
+     }
+@@ -571,7 +607,6 @@
+         }
+         match self.create(el) {
+             Ok(l) => {
+-                self.app.window_created(&l.window);
+                 self.live = Some(l);
+                 self.app.setup(&mut self.ctx);
+                 self.frame();
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -354,11 +354,15 @@
+ impl Context {
+     /// Creates the state of a window with the default theme.
+     pub fn new() -> Self {
++        Self::with_text(TextEngine::new())
++    }
++
++    pub(crate) fn with_text(text: TextEngine) -> Self {
+         Self {
+             input: Input::new(),
+             theme: Theme::default(),
+             paint: Paint::default(),
+-            text: TextEngine::new(),
++            text,
+             time: 0.0,
+             dt: 0.0,
+             frame: 0,
+--- a/src/gpu/mod.rs
++++ b/src/gpu/mod.rs
+@@ -49,8 +49,12 @@
+
+ impl Gpu {
+     pub fn instance() -> wgpu::Instance {
++        Self::instance_for(wgpu::Backends::PRIMARY)
++    }
++
++    pub fn instance_for(backends: wgpu::Backends) -> wgpu::Instance {
+         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+-        desc.backends = wgpu::Backends::PRIMARY;
++        desc.backends = backends;
+         if cfg!(not(debug_assertions)) {
+             desc.flags = wgpu::InstanceFlags::empty();
+         }
+--- a/src/text.rs
++++ b/src/text.rs
+@@ -257,6 +257,10 @@
+     pub fn new() -> Self {
+         let mut db = fontdb::Database::new();
+         db.load_system_fonts();
++        Self::with_fonts(db)
++    }
++
++    pub(crate) fn with_fonts(db: fontdb::Database) -> Self {
+         let has =
+             |db: &fontdb::Database, name: &str| db.faces().any(|f| f.families.iter().any(|x| x.0 == name));
+         let pick =
+@@ -283,7 +287,12 @@
+         )
+         .unwrap_or_else(|| "monospace".into());
+         let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+-        let buffer = Buffer::new(&mut fonts, Metrics::new(16.0, 20.0));
++        let metrics = Metrics::new(16.0, 20.0);
++        let buffer = if fonts.db().is_empty() {
++            Buffer::new_empty(metrics)
++        } else {
++            Buffer::new(&mut fonts, metrics)
++        };
+         Self {
+             fonts,
+             swash: SwashCache::new(),
