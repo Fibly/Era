@@ -28,6 +28,7 @@ pub struct EraApp {
     pill: pill::PillState,
     settings_open: bool,
     settings_pane: usize,
+    defaults: settings_window::DefaultPlayer,
     last_move: f64,
     controls_visible: bool,
     settings_seen: u64,
@@ -61,6 +62,7 @@ impl EraApp {
             pill: pill::PillState::default(),
             settings_open: false,
             settings_pane: 0,
+            defaults: settings_window::DefaultPlayer::default(),
             last_move: 0.0,
             controls_visible: true,
             settings_seen: 0,
@@ -361,7 +363,8 @@ impl App for EraApp {
         }
 
         if self.settings_open {
-            settings_window::draw(ctx, screen, &self.shared, &mut self.settings_open, &mut self.settings_pane);
+            settings_window::draw(ctx, screen, &self.shared, &mut self.settings_open,
+                &mut self.settings_pane, &mut self.defaults);
         }
 
         // Escape closes the settings overlay, then leaves dynamic fullscreen.
@@ -370,6 +373,10 @@ impl App for EraApp {
             self.settings_open = false;
         } else if escape {
             player::exit_fullscreen(&self.shared);
+        }
+
+        if !self.settings_open || self.settings_pane != settings_window::DEFAULT_PLAYER {
+            self.defaults.leave();
         }
 
         // Keep frames coming while the controls can hide on their own.

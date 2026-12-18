@@ -3,6 +3,7 @@
 
 mod app;
 mod audio_meter;
+mod defaults;
 mod formats;
 mod library;
 mod media_library;

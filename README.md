@@ -45,6 +45,14 @@ seeking, and live-tunable glass appearance.
 - **Single instance** — launching Era again (for example "Open with" on a
   media file while it runs) hands the file to the running player.
 
+## Default player
+
+In **Settings → Default Player**, search for file types or browse the
+categories, select extensions and choose **Open Windows Settings**. Confirm
+each association in Windows. Era registers the current executable for
+those formats under your account. Install or move it to its permanent
+location first.
+
 ## Building
 
 You need Rust 1.90+ (the project pins a recent stable toolchain), a GPU with
