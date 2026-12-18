@@ -30,7 +30,6 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
     // Blocks hover on the content below, like a real title bar.
     ctx.interact(Id::new("titlebar.block"), strip, Rect::EVERYTHING, layer, Sense::Hover);
     let shared = shared.clone();
-    let title = title.to_string();
     let mut ui = Ui::new(ctx, layer, Id::new("titlebar.ui"), strip);
     let full = ui.max_rect;
     // The drag region covers everything; buttons drawn later win.
@@ -55,6 +54,8 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
     // the window is inactive.
     let title = if title.is_empty() { "Era".to_string() } else { format!("Era — {}", title) };
     let st = TextStyle::new(12.0).weight(Weight::Semibold);
+    let title_width = full.width() - 2.0 * (CAPTION_WIDTH * 4.0 + 24.0);
+    let title = crate::ui::ellipsize(ui.ctx, &title, &st, title_width.max(1.0));
     let layout = ui.layout_text(&title, &st);
     let fade = if active { 0.9 } else { 0.4 };
     let color = ui.surface.text_color().fade(fade);
@@ -86,6 +87,8 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
         vec2(max_button.min.x - CAPTION_WIDTH, full.min.y),
         vec2(CAPTION_WIDTH, HEIGHT),
     );
+    let pin = Rect::from_min_size(min_button.min - vec2(CAPTION_WIDTH, 0.0), min_button.size());
+    pin_button(&mut ui, &shared, pin, glyph, hover_fill);
     window_button(&mut ui, &shared, min_button, "min", "Minimize", glyph, hover_fill, pressed_fill, {
         move |p, center, color| {
             p.line(center + vec2(-GLYPH * 0.5, 0.0), center + vec2(GLYPH * 0.5, 0.0), 1.0, color);
@@ -220,4 +223,39 @@ fn window_button(
             _ => ui.ctx.host_commands.push(rust_glass::context::HostCommand::Close),
         }
     }
+}
+
+fn pin_button(ui: &mut Ui, shared: &Shared, rect: Rect, glyph: Color, hover: Color) {
+    let id = ui.id.with("pin");
+    let response = ui.interact(id, rect, Sense::Click);
+    let pinned = player::pinned(shared);
+    let label = if pinned { "Unpin window" } else { "Keep on top" };
+    if let Some(node) = ui.access(id, rust_glass::accessibility::Role::Button, rect) {
+        node.label(label);
+    }
+    if response.hovered {
+        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+        rust_glass::widgets::popup::tooltip(ui.ctx, id, rect, label);
+    }
+    if response.clicked {
+        player::set_pinned(shared, !pinned);
+    }
+    let active = ui.ctx.animate_bool(id.with("active"), pinned, Tuning::SNAP).clamp(0.0, 1.0);
+    let angle = (1.0 - active) * std::f32::consts::FRAC_PI_4;
+    let (sin, cos) = angle.sin_cos();
+    let point = |x: f32, y: f32| rect.center() + vec2(x * cos - y * sin, x * sin + y * cos);
+    let accent = ui.ctx.theme.accent;
+    let mut p = ui.painter();
+    if response.hovered {
+        p.fill(rect, 0.0, hover);
+    }
+    p.fill(rect, 0.0, accent.fade(0.16 * active));
+    let ink = if pinned { accent } else { glyph };
+    p.line(point(-3.5, -6.0), point(3.5, -6.0), 1.3, ink);
+    for side in [-1.0, 1.0] {
+        p.line(point(2.5 * side, -6.0), point(2.5 * side, -1.0), 1.3, ink);
+        p.line(point(2.5 * side, -1.0), point(5.0 * side, 1.5), 1.3, ink);
+    }
+    p.line(point(-5.0, 1.5), point(5.0, 1.5), 1.3, ink);
+    p.line(point(0.0, 1.5), point(0.0, 6.5), 1.3, ink);
 }

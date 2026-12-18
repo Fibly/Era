@@ -88,6 +88,10 @@ for EXR and converts it to sRGB. Other sequence images keep their encoded
 RGB. No profiles or LUTs ship with Era. If a config or LUT goes missing,
 restore the files, choose another config or clear the selection.
 
+## Keep on top
+
+Use the pin beside Minimize or the switch under **Settings → Glass** to keep this window on top until you unpin or quit.
+
 ## Building
 
 You need Rust 1.90+ (the project pins a recent stable toolchain), a GPU with

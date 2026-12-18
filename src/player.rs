@@ -780,6 +780,26 @@ pub fn is_window_active(shared: &Shared) -> bool {
     hwnd != 0 && unsafe { GetForegroundWindow() == HWND(hwnd as *mut _) }
 }
 
+/// Read the actual window style so external changes are reflected in the pin.
+pub fn pinned(shared: &Shared) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, WS_EX_TOPMOST};
+    let hwnd = shared.hwnd();
+    hwnd != 0 && unsafe { GetWindowLongPtrW(HWND(hwnd as *mut _), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
+}
+
+pub fn set_pinned(shared: &Shared, on: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+    let hwnd = HWND(shared.hwnd() as *mut _);
+    let order = if on { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+    if unsafe { SetWindowPos(hwnd, order, 0, 0, 0, 0, flags) }.is_err() || pinned(shared) != on {
+        shared.toast(ToastIcon::Warning, "Could not change Keep on top", None);
+    }
+    shared.wake();
+}
+
 pub fn minimize_window(shared: &Shared) {
     let hwnd = shared.hwnd();
     if hwnd != 0 {
