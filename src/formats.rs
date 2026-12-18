@@ -271,4 +271,24 @@ mod tests {
         assert!(is_image_extension("webp"));
         assert!(is_image_extension("avif"));
     }
+
+    #[test]
+    fn only_simple_probed_videos_can_skip_the_initial_seek() {
+        use crate::player::starts_at_zero;
+        let path = "memory://sample";
+        let mut media = info(true, true);
+        assert!(starts_at_zero(&media, path));
+        assert!(!starts_at_zero(&media, "memory://previous"));
+        assert!(!starts_at_zero(&info(false, true), path));
+        media.start_time_micros = Some(100);
+        assert!(!starts_at_zero(&media, path));
+        media.start_time_micros = None;
+        media.video_start_micros = Some(500);
+        assert!(!starts_at_zero(&media, path));
+        media.video_start_micros = None;
+        media.streams.push(media.streams[1].clone());
+        assert!(!starts_at_zero(&media, path));
+        media.streams[2].kind = StreamKind::Subtitle;
+        assert!(!starts_at_zero(&media, path));
+    }
 }

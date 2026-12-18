@@ -176,6 +176,20 @@ pub fn open_source(shared: &Shared, source: &str) -> Result<(), String> {
     open_when_ready(shared, source, None)
 }
 
+/// Photon already starts at zero on load. Only reuse that position when
+/// the startup probe confirms a simple timeline with no track choices.
+/// Subtitles need a flush and delayed streams need the seek target clamped.
+pub(crate) fn starts_at_zero(info: &MediaInfo, source: &str) -> bool {
+    info.source_uri == source
+        && info.video.is_some()
+        && info.start_time_micros.unwrap_or(0) == 0
+        && info.video_start_micros.unwrap_or(0) == 0
+        && info.variants.is_empty()
+        && info.streams.iter().filter(|s| s.kind == StreamKind::Video).count() == 1
+        && info.streams.iter().filter(|s| s.kind == StreamKind::Audio).count() <= 1
+        && !info.streams.iter().any(|s| s.kind == StreamKind::Subtitle)
+}
+
 pub fn open_when_ready(
     shared: &Shared,
     source: &str,
@@ -193,6 +207,7 @@ pub fn open_when_ready(
         );
         return Ok(());
     }
+    let startup = window.is_some();
     if let Some(ready) = window && ready.recv().is_err() {
         return Ok(());
     }
@@ -215,18 +230,20 @@ pub fn open_when_ready(
         runtime
             .set_playback_rate(settings.playback_speed)
             .map_err(|error| format!("Could not change playback speed: {error}"))?;
-        // A seek after the first load flushes the subtitle path; without it the
-        // default subtitle track stays silent until the tracks are reloaded.
-        // Still images have no subtitle or timeline, and the seek would race
-        // the freshly decoded single frame out of the pipeline, so skip it.
-        // Registered library videos resume where they were left off instead
-        // of the beginning.
+        // Never flush away a still image's only frame. Keep the usual
+        // seek for resume, source switches and incomplete startup probes.
         if kind != MediaKind::Image {
             let resume = shared.library.resume_seconds(source);
-            let target = resume.unwrap_or(0.0);
-            runtime
-                .seek(MediaTime::from_micros((target.max(0.0) * 1_000_000.0) as i64), true)
-                .map_err(|error| format!("Could not seek: {error}"))?;
+            let keep_first_frame = startup
+                && resume.is_none()
+                && shared.probed_source.lock().is_ok_and(|path| *path == source)
+                && runtime.media_info().is_some_and(|info| starts_at_zero(&info, source));
+            if !keep_first_frame {
+                let seconds = resume.unwrap_or(0.0).max(0.0);
+                let target = MediaTime::from_micros((seconds * 1_000_000.0) as i64);
+                runtime.seek(target, true)
+                    .map_err(|error| format!("Could not seek: {error}"))?;
+            }
             if let Some(resume) = resume {
                 shared.notify("Resumed", Some(crate::ui::format_time(resume)));
             }

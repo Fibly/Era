@@ -537,3 +537,6 @@ impl EraApp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
