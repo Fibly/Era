@@ -369,7 +369,8 @@ impl App for EraApp {
             fit,
         );
         if self.video.has_picture() && !menu_open {
-            self.video.zoom.draw_feedback(ctx, video_area);
+            let toast_height = self.toasts.len() as f32 * toasts::ROW;
+            self.video.zoom.draw_feedback(ctx, video_area, toast_height);
         }
         self.skip_indicator.draw(ctx, video_area);
         if title_h > 0.0 {

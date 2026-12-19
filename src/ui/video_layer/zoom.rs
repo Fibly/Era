@@ -107,7 +107,7 @@ impl Zoom {
         )
     }
 
-    pub fn draw_feedback(&mut self, ctx: &mut Context, area: Rect) {
+    pub fn draw_feedback(&mut self, ctx: &mut Context, area: Rect, toast_height: f32) {
         let Some((start, text)) = &self.feedback else {
             return;
         };
@@ -118,9 +118,11 @@ impl Zoom {
         }
         let style = TextStyle::new(15.0).weight(Weight::Semibold);
         let label = ctx.text.layout(text, &style);
-        let center = vec2(area.center().x, area.min.y + 38.0);
+        let id = Id::new("zoom-feedback");
+        let row = ctx.animate(id.with("row"), toast_height, Tuning::SMOOTH);
+        let center = vec2(area.center().x, area.min.y + row + 37.0);
         let badge = Rect::from_center_size(center, label.size + vec2(32.0, 14.0));
-        let layer = ctx.layer(Id::new("zoom-feedback"), Order::Content);
+        let layer = ctx.layer(id, Order::Content);
         if age < 0.65 {
             ctx.request_repaint_after(std::time::Duration::from_secs_f32(0.65 - age));
         } else {

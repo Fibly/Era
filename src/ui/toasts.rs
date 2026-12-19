@@ -8,7 +8,7 @@ use rust_glass::prelude::*;
 const SHOW: f64 = 2.6;
 const OUT: f64 = 0.4;
 /// Vertical distance between stacked toasts.
-const ROW: f32 = 54.0;
+pub(crate) const ROW: f32 = 54.0;
 
 /// One toast waiting to be shown.
 pub struct Toast {
