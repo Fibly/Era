@@ -34,6 +34,8 @@ impl Zoom {
             return;
         }
         let input = &mut ctx.input;
+        // Windows can deliver a wheel event before the first cursor move.
+        let pointer = input.pointer.unwrap_or_else(|| area.center());
         let reset = input.take_key(Key::Char('0'));
         let plus = input.take_key(Key::Char('+')) || input.take_key(Key::Char('='));
         let minus = input.take_key(Key::Char('-'));
@@ -43,12 +45,11 @@ impl Zoom {
             (self.steps + if plus { 1.0 } else { -1.0 }, area.center())
         } else if input.scroll.y != 0.0
             && !input.down
-            && let Some(p) = input.pointer
-            && area.contains(p)
-            && !controls.contains(p)
+            && area.contains(pointer)
+            && !controls.contains(pointer)
         {
             let lines = std::mem::take(&mut input.scroll.y) / POINTS_PER_LINE;
-            (self.steps + lines, p)
+            (self.steps + lines, pointer)
         } else {
             return;
         };

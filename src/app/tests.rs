@@ -23,6 +23,9 @@ fn picture_zoom_respects_controls_and_file_changes() {
         let center = vec2(width as f32, height as f32) * 0.5;
         head.step(&mut app, dt, &[Event::PointerMoved(center), wheel.clone()]);
         assert!(app.video.zoom.scale() > 1.0);
+        head.step(&mut app, dt, &[Event::PointerLeft, Event::Scroll(vec2(0.0, -56.0))]);
+        assert_eq!(app.video.zoom.scale(), 1.0);
+        head.step(&mut app, dt, &[wheel.clone()]);
         shared.video.push(picture(), &|| {});
         for key in ['+', '=', '+'] {
             head.step(&mut app, dt, &[Event::Key(Key::Char(key))]);
