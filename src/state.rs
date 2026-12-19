@@ -61,10 +61,26 @@ impl VideoInbox {
     }
 
     fn publish(&self, update: VideoUpdate, wake: &dyn Fn()) {
-        if let Ok(mut slot) = self.slot.lock() {
-            *slot = Some(update);
+        // Drop or recycle a superseded frame outside the inbox lock.
+        let previous = self.slot.lock().ok().and_then(|mut slot| slot.replace(update));
+        #[cfg(era_stream_uploads)]
+        if let Some(VideoUpdate::Show(frame)) = previous
+            && frame.rgba.capacity() <= 1920 * 1080 * 4
+            && let Ok(mut recycled) = self.recycled.lock()
+        {
+            *recycled = Some(frame.rgba);
         }
+        #[cfg(not(era_stream_uploads))]
+        drop(previous);
         wake();
+    }
+
+    /// Returned allocations are only available with the release renderer.
+    pub fn take_pixels(&self) -> Option<Vec<u8>> {
+        #[cfg(era_stream_uploads)]
+        { self.recycled.lock().ok()?.take() }
+        #[cfg(not(era_stream_uploads))]
+        { None }
     }
 
     pub fn take(&self) -> Option<VideoUpdate> {

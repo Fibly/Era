@@ -73,3 +73,47 @@ impl VideoLayer {
         fit
     }
 }
+
+#[cfg(all(test, era_stream_uploads))]
+mod tests {
+    use super::*;
+    use crate::state::VideoFrame;
+    use rust_glass::app::{App, FrameInfo};
+    use rust_glass::headless::Headless;
+
+    #[derive(Default)]
+    struct Stream {
+        inbox: VideoInbox,
+        layer: VideoLayer,
+    }
+
+    impl App for Stream {
+        fn update(&mut self, ctx: &mut Context, _: &FrameInfo) {
+            self.layer.sync(ctx, &self.inbox);
+        }
+    }
+
+    #[test]
+    #[ignore = "Requires a graphics adapter"]
+    fn returns_only_completed_or_superseded_pixels() {
+        let mut head = Headless::new(128, 128, 1.0).unwrap();
+        let mut stream = Stream::default();
+        let frame = |rgba| VideoFrame { width: 512, height: 256, rgba };
+        let mut pixels = vec![0; 512 * 256 * 4];
+        let original = pixels.as_ptr();
+        for value in [17, 79] {
+            pixels.fill(value);
+            stream.inbox.push(frame(pixels), &|| {});
+            assert!(stream.inbox.take_pixels().is_none());
+            head.step(&mut stream, 1.0 / 24.0, &[]);
+            pixels = stream.inbox.take_pixels().unwrap();
+            assert_eq!(pixels.as_ptr(), original);
+            assert!(pixels.iter().all(|&p| p == value));
+        }
+        stream.inbox.push(frame(pixels), &|| {});
+        stream.inbox.push(frame(vec![1; 512 * 256 * 4]), &|| {});
+        let superseded = stream.inbox.take_pixels().unwrap();
+        assert_eq!(superseded.as_ptr(), original);
+        assert!(stream.inbox.take_pixels().is_none());
+    }
+}
