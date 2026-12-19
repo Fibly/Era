@@ -47,8 +47,6 @@ fn main() {
         return;
     };
 
-    #[cfg(era_stream_uploads)]
-    let graphics = rust_glass::app::GraphicsStartup::begin();
     let shared = Arc::new(Shared::new(data_dir()));
     // Subscribe before a fast local file can finish probing.
     player::spawn_media_event_pump(shared.clone());
@@ -77,6 +75,10 @@ fn main() {
         icon: ui::brand::window_icon(),
         ..Default::default()
     };
+    // Let media probing and the window thread get a head start on the
+    // Windows DLL loader before Vulkan discovers the installed drivers.
+    #[cfg(era_stream_uploads)]
+    let graphics = rust_glass::app::GraphicsStartup::begin();
     #[cfg(era_stream_uploads)]
     let result = rust_glass::app::run_prepared(options, app, graphics);
     #[cfg(not(era_stream_uploads))]
