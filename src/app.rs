@@ -236,7 +236,7 @@ impl App for EraApp {
             crate::video::first_picture::paint(&self.shared, window, picture)
         }) else { return false };
         if opening.is_some() {
-            self.presentation.start();
+            self.presentation.start(self.shared.hwnd() as isize);
         }
         self.first_paint = opening;
         true
@@ -252,11 +252,10 @@ impl App for EraApp {
         // Closing during graphics setup must release the waiting opener
         // without starting the playback clock.
         drop(self.startup.take());
+        // If the swapchain is in progress, keep its driver loaded until
+        // the graphics worker finishes. Dropping the app releases it.
         #[cfg(era_stream_uploads)]
-        {
-            drop(self.first_paint.take());
-            self.presentation.release();
-        }
+        drop(self.first_paint.take());
         player::begin_shutdown(&self.shared);
         true
     }

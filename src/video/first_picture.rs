@@ -114,9 +114,19 @@ pub struct PresentationWarmup {
 }
 
 impl PresentationWarmup {
-    pub fn start(&mut self) {
+    pub fn start(&mut self, hwnd: isize) {
         use windows::Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_HARDWARE, Direct3D11::*};
 
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW, WM_CLOSE};
+
+        // Showing and painting the first picture can queue a close before
+        // winit regains control. Let winit handle it without loading another driver.
+        let mut message = MSG::default();
+        let window = HWND(hwnd as *mut _);
+        if unsafe { PeekMessageW(&mut message, window, WM_CLOSE, WM_CLOSE, PM_NOREMOVE) }.as_bool()
+        {
+            return;
+        }
         let (ready, handoff) = std::sync::mpsc::channel();
         let worker = std::thread::Builder::new()
             .name("era-presentation".into())
