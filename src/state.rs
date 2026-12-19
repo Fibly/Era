@@ -125,7 +125,10 @@ impl PreviewChannel {
                 return;
             }
         }
-        state.result = None;
+        // Keep the bubble open while the next thumbnail for this file decodes.
+        if !matches!(&state.target, Some((current, _)) if current == source) {
+            state.result = None;
+        }
         state.target = Some((source.to_owned(), seconds));
         state.pending = true;
         self.ready.notify_one();
@@ -349,6 +352,11 @@ mod tests {
         assert!(channel.peek().is_none());
         channel.publish("video", frame(3.0), &|| {});
         assert_eq!(channel.peek().unwrap().seconds, 3.0);
+        channel.request("video", 4.0);
+        assert_eq!(channel.peek().unwrap().seconds, 3.0);
+        channel.request("other", 4.0);
+        assert!(channel.peek().is_none());
+        channel.publish("video", frame(4.0), &|| panic!("previous source"));
         channel.clear();
         channel.publish("video", frame(3.0), &|| panic!("late wake"));
         assert!(channel.peek().is_none());

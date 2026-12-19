@@ -348,7 +348,8 @@ impl App for EraApp {
             self.last_move = ctx.time;
         }
         let pointer = ctx.input.pointer;
-        let over_pill = pointer.is_some_and(|p| self.pill.rect.contains(p));
+        // Sliding past a parked pointer must not reverse the hide animation.
+        let over_pill = pointer.is_some_and(|p| pill::rect_for(ctx.screen).contains(p));
         let sequence_popup = crate::ui::sequence_settings_id();
         let opened = self.shared.sequence.show_controls.swap(false, Ordering::AcqRel);
         if opened {
