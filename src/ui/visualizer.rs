@@ -69,6 +69,18 @@ impl Texture {
     }
 }
 
+/// Map a bar back into the same center crop used for the backdrop.
+/// Gather a slightly wider vertical slice to refract nearby colors.
+fn reflection_uv(crop: Rect, area: Rect, bar: Rect) -> Rect {
+    let dx = crop.width() / area.width().max(1.0);
+    let dy = crop.height() / area.height().max(1.0);
+    let center = vec2(
+        crop.min.x + (bar.center().x - area.min.x) * dx,
+        crop.min.y + (bar.center().y - area.min.y) * dy,
+    );
+    Rect::from_center_size(center, vec2(bar.width() * dx, bar.height() * dy * 1.5))
+}
+
 #[derive(Default)]
 pub struct Visualizer {
     source: String,
@@ -166,16 +178,14 @@ impl Visualizer {
         let span = (area.width() * 0.68).min(660.0);
         let mut baseline = center.y;
         let mut amplitude = (area.height() * 0.31).min(196.0);
-        painter.gradient(
-            area,
-            0.0,
-            Color::hex(0x151820).lerp(accent, 0.09),
-            Color::hex(0x07080c).lerp(accent, 0.04),
-            vec2(0.0, 1.0),
-        );
+        let top = Color::hex(0x151820).lerp(accent, 0.09);
+        let bottom = Color::hex(0x07080c).lerp(accent, 0.04);
+        painter.gradient(area, 0.0, top, bottom, vec2(0.0, 1.0));
+        let mut backdrop = None;
         if let Some(art) = &self.art {
             if self.layout != AudioLayout::Cover {
                 let bg = &art.backdrop;
+                backdrop = Some((bg.id, bg.uv(area)));
                 painter.image(area, 0.0, bg.id, bg.uv(area), Color::WHITE);
                 painter.fill(area, 0.0, Color::black(if solid { 0.75 } else { 0.52 }));
             }
@@ -205,7 +215,13 @@ impl Visualizer {
         let levels = self.spectrum.as_ref().map(|s| s.levels).unwrap_or_default();
         let step = span / levels.len() as f32;
         let width = step * 0.61;
-        let tint = accent.lerp(Color::WHITE, 0.64);
+        let position = (baseline - area.min.y) / area.height().max(1.0);
+        let background = top.lerp(bottom, position);
+        let tint = if backdrop.is_some() {
+            Color::WHITE
+        } else {
+            background.lerp(Color::WHITE, 0.74)
+        };
         for (i, level) in levels.iter().enumerate() {
             let x = center.x - span * 0.5 + (i as f32 + 0.5) * step;
             let height = width + level * amplitude;
@@ -214,19 +230,25 @@ impl Visualizer {
                 painter.fill(bar, Corner::Capsule, tint);
                 continue;
             }
+            if let Some((image, crop)) = backdrop {
+                // Reuse the undimmed, already blurred texture. No GPU
+                // readback, per-bar blur or per-frame artwork decoding.
+                painter.image(
+                    bar,
+                    Corner::Capsule,
+                    image,
+                    reflection_uv(crop, area, bar),
+                    Color::white(0.82),
+                );
+            } else {
+                painter.fill(bar, Corner::Capsule, background.lerp(Color::WHITE, 0.14));
+            }
             painter.gradient(
                 bar,
                 Corner::Capsule,
-                Color::white(0.94),
-                tint.alpha(0.08),
-                vec2(0.2, 1.0),
-            );
-            painter.gradient(
-                bar,
-                Corner::Capsule,
-                accent.alpha(0.04),
-                tint.alpha(0.28),
-                vec2(0.0, 1.0),
+                Color::white(0.78),
+                Color::white(0.01),
+                vec2(0.18, 1.0),
             );
             // A short reflection at the foot leaves the center translucent.
             let mut foot = bar;
@@ -251,6 +273,17 @@ mod tests {
     use rust_glass::headless::Headless;
     use std::sync::atomic::Ordering;
     use std::time::Instant;
+
+    #[test]
+    fn reflections_follow_the_background_crop() {
+        let area = rect(20.0, 40.0, 800.0, 400.0);
+        let crop = super::super::artwork::cover_uv(400, 400, area);
+        let bar = Rect::from_center_size(vec2(220.0, 240.0), vec2(12.0, 40.0));
+        let uv = reflection_uv(crop, area, bar);
+        assert!((uv.center().x - 0.25).abs() < 0.001);
+        assert!((uv.center().y - 0.5).abs() < 0.001);
+        assert!((uv.height() - 0.075).abs() < 0.001);
+    }
 
     #[test]
     #[ignore = "Requires ERA_TEST_ART, an audio device and graphics adapter"]

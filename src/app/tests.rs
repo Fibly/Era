@@ -203,3 +203,24 @@ fn hiding_controls_cannot_wake_themselves_under_a_parked_pointer() {
         player::shutdown(&shared);
     }
 }
+
+#[test]
+#[ignore = "Requires a graphics adapter and a Windows desktop"]
+fn artwork_settings_fit_the_appearance_panel() {
+    for (width, height) in [(760, 520), (1280, 800)] {
+        let shared = Arc::new(Shared::new(None));
+        let mut app = EraApp::new(shared.clone());
+        app.settings_open = true;
+        app.settings_pane = 3;
+        let mut head = Headless::new(width, height, 1.0).unwrap();
+        head.settle(&mut app, 0.4);
+        if let Ok(dir) = std::env::var("ERA_TEST_CAPTURE") {
+            let path = std::path::Path::new(&dir).join(format!("appearance-{width}.rgba"));
+            std::fs::write(path, head.pixels()).unwrap();
+        }
+        assert_eq!(app.settings.audio_layout.label(), "Cover and backdrop");
+        head.step(&mut app, 0.016, &[Event::Key(Key::Escape)]);
+        assert!(!app.settings_open);
+        player::shutdown(&shared);
+    }
+}

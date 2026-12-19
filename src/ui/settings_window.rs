@@ -153,7 +153,9 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, open: &mut bo
                     0 => playback_pane(ui, &shared),
                     1 => tracks_pane(ui, &shared),
                     2 => subtitle_style_pane(ui, &shared),
-                    3 => appearance_pane(ui, &shared, &mut preferences.icon),
+                    3 => ui.padded(vec2(12.0, 0.0), |ui| {
+                        appearance_pane(ui, &shared, &mut preferences.icon);
+                    }),
                     4 => panel.options.draw(ui, &shared, Some(open)),
                     _ => updates_pane(ui, &shared),
                 });

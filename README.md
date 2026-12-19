@@ -50,7 +50,8 @@ seeking, and live-tunable glass appearance.
 **Settings → Appearance → Album artwork** controls whether the visualizer
 shows a cover and backdrop (default), a soft backdrop, a cover above the
 bars or bars alone. Files without readable embedded artwork show just
-the bars. They follow Era’s output from low to high frequencies. Pausing
+the bars. The glass picks up the colors behind each bar, using the same
+soft image as the backdrop when visible. The bars follow Era’s output from low to high frequencies. Pausing
 stops analysis, and Bars only skips artwork decoding.
 
 ## Image sequences
