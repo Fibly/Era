@@ -53,21 +53,19 @@ fn main() {
     // Subscribe before a fast local file can finish probing.
     player::spawn_media_event_pump(shared.clone());
     video::spawn_convert_thread(shared.clone());
-    // Probe the initial source while rust-glass creates the renderer. Start
-    // its playback clock only when the window can show the first picture.
+    // Probe alongside graphics startup. Only visual media needs to wait
+    // for a surface before starting its playback clock.
     let mut app = app::EraApp::new(shared.clone());
     if let Some(source) = arg {
-        let ready = app.startup_signal();
+        let ready = (formats::classify(&source, None) != formats::MediaKind::Audio)
+            .then(|| app.startup_signal());
         let worker = shared.clone();
         std::thread::spawn(move || {
-            if let Err(error) = player::open_when_ready(&worker, &source, Some(ready)) {
+            if let Err(error) = player::open_when_ready(&worker, &source, ready) {
                 worker.set_error(Some(error));
             }
         });
     }
-    // Folder metadata, previews and update checks can start after the
-    // initial file has been handed off to the opener.
-    player::spawn_background_pumps(shared.clone());
     if let Some(event) = event {
         *shared.watcher.lock().unwrap() = Some(instance::Watcher::start(event, &shared));
     }

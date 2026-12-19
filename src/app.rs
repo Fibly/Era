@@ -199,6 +199,9 @@ impl App for EraApp {
         if let Some(ready) = self.startup.take() {
             let _ = ready.send(());
         }
+        // Folder enumeration, preview workers and update checks are not
+        // needed to decode the first picture or create the window.
+        player::spawn_background_pumps(self.shared.clone());
         ctx.theme.dark = true;
         ctx.clear_color = Color::BLACK;
     }
