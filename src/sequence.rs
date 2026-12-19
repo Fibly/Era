@@ -119,10 +119,12 @@ impl Player {
     }
 
     pub fn show_selected(shared: &Arc<Shared>) {
-        let Ok(current) = shared.sequence.current.lock() else { return };
-        let Some(session) = current.as_ref() else { return };
-        let selected = session.selected.clone();
-        let id = shared.sequence.request.fetch_add(1, Ordering::AcqRel) + 1;
+        let (selected, id) = {
+            let Ok(current) = shared.sequence.current.lock() else { return };
+            let Some(session) = current.as_ref() else { return };
+            let id = shared.sequence.request.fetch_add(1, Ordering::AcqRel) + 1;
+            (session.selected.clone(), id)
+        };
         let shared = shared.clone();
         std::thread::spawn(move || open(&shared, &selected, vec![selected.clone()], id));
     }
