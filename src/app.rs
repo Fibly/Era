@@ -22,6 +22,8 @@ const LIBRARY_REFRESH: f64 = 2.0;
 pub struct EraApp {
     shared: Arc<Shared>,
     startup: Option<mpsc::Sender<()>>,
+    #[cfg(era_stream_uploads)]
+    first_paint: Option<crate::video::first_picture::Opening>,
     video: video_layer::VideoLayer,
     subtitle_ui: subtitles::SubtitleUi,
     preview_ui: seek_preview::PreviewUi,
@@ -60,6 +62,8 @@ impl EraApp {
             preferences: settings_window::Preferences::new(&shared),
             shared,
             startup: None,
+            #[cfg(era_stream_uploads)]
+            first_paint: None,
             video: video_layer::VideoLayer::default(),
             subtitle_ui: subtitles::SubtitleUi::default(),
             preview_ui: seek_preview::PreviewUi::default(),
@@ -190,6 +194,8 @@ impl App for EraApp {
         if let Some(waker) = ctx.waker() {
             self.shared.store_waker(waker);
         }
+        #[cfg(era_stream_uploads)]
+        drop(self.first_paint.take());
         if let Some(ready) = self.startup.take() {
             let _ = ready.send(());
         }
@@ -211,6 +217,18 @@ impl App for EraApp {
         }
     }
 
+    #[cfg(era_stream_uploads)]
+    fn initial_picture(&mut self, window: &rust_glass::winit::window::Window) -> bool {
+        if self.startup.is_none() || self.shared.current_kind() != MediaKind::Video {
+            return true;
+        }
+        let Some(opening) = self.shared.video.with_first_picture(|picture| {
+            crate::video::first_picture::paint(&self.shared, window, picture)
+        }) else { return false };
+        self.first_paint = opening;
+        true
+    }
+
     fn file_dropped(&mut self, _ctx: &mut Context, path: &std::path::Path) {
         if crate::formats::is_media_file(path) {
             self.open_media(&path.to_string_lossy());
@@ -218,6 +236,11 @@ impl App for EraApp {
     }
 
     fn close_requested(&mut self, _ctx: &mut Context) -> bool {
+        // Closing during graphics setup must release the waiting opener
+        // without starting the playback clock.
+        drop(self.startup.take());
+        #[cfg(era_stream_uploads)]
+        drop(self.first_paint.take());
         player::begin_shutdown(&self.shared);
         true
     }
@@ -372,6 +395,13 @@ impl App for EraApp {
                     self.pill.timeline_active(),
                 ));
         self.controls_visible = visible;
+        // Sample the clock on frames we already draw. Keep the last snapshot
+        // during a blocking seek and leave sequence timing to its own player.
+        if visible && self.playing && !self.shared.sequence.active()
+            && let Ok(runtime) = self.shared.runtime.try_lock()
+        {
+            self.time.position = runtime.position().as_micros() as f64 / 1_000_000.0;
+        }
         pill::draw(
             ctx,
             screen,

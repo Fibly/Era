@@ -46,6 +46,9 @@ pub enum VideoUpdate {
 #[derive(Default)]
 pub struct VideoInbox {
     slot: Mutex<Option<VideoUpdate>>,
+    /// One completed upload can supply storage for the next conversion.
+    #[cfg(era_stream_uploads)]
+    pub recycled: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 impl VideoInbox {
@@ -58,10 +61,36 @@ impl VideoInbox {
     }
 
     fn publish(&self, update: VideoUpdate, wake: &dyn Fn()) {
-        if let Ok(mut slot) = self.slot.lock() {
-            *slot = Some(update);
+        // Drop or recycle a superseded frame outside the inbox lock.
+        let previous = self.slot.lock().ok().and_then(|mut slot| slot.replace(update));
+        #[cfg(era_stream_uploads)]
+        if let Some(VideoUpdate::Show(frame)) = previous
+            && frame.rgba.capacity() <= 1920 * 1080 * 4
+            && let Ok(mut recycled) = self.recycled.lock()
+        {
+            *recycled = Some(frame.rgba);
         }
+        #[cfg(not(era_stream_uploads))]
+        drop(previous);
         wake();
+    }
+
+    /// Returned allocations are only available with the release renderer.
+    pub fn take_pixels(&self) -> Option<Vec<u8>> {
+        #[cfg(era_stream_uploads)]
+        { self.recycled.lock().ok()?.take() }
+        #[cfg(not(era_stream_uploads))]
+        { None }
+    }
+
+    /// Borrow the paused picture without consuming the first GPU upload.
+    #[cfg(era_stream_uploads)]
+    pub fn with_first_picture<R>(&self, paint: impl FnOnce(&VideoFrame) -> R) -> Option<R> {
+        let slot = self.slot.lock().ok()?;
+        match slot.as_ref()? {
+            VideoUpdate::Show(frame) => Some(paint(frame)),
+            VideoUpdate::Clear => None,
+        }
     }
 
     pub fn take(&self) -> Option<VideoUpdate> {
@@ -184,6 +213,7 @@ pub struct Shared {
     /// Source whose probe announcement and remembered-track inference were
     /// already applied; track switches re-probe the same source.
     pub probed_source: Mutex<String>,
+    pub prime_on_probe: AtomicBool,
     pub last_probed_kind: Mutex<MediaKind>,
     pub demux_eof: AtomicBool,
     pub subtitles_enabled: AtomicBool,
@@ -243,6 +273,7 @@ impl Shared {
             kind: Mutex::new(MediaKind::Video),
             source: Mutex::new(String::new()),
             probed_source: Mutex::new(String::new()),
+            prime_on_probe: AtomicBool::new(false),
             last_probed_kind: Mutex::new(MediaKind::Video),
             demux_eof: AtomicBool::new(false),
             subtitles_enabled: AtomicBool::new(loaded.subtitles_enabled),

@@ -47,9 +47,11 @@ fn main() {
         return;
     };
 
+    #[cfg(era_stream_uploads)]
+    let graphics = rust_glass::app::GraphicsStartup::begin();
     let shared = Arc::new(Shared::new(data_dir()));
     // Subscribe before a fast local file can finish probing.
-    player::spawn_pumps(shared.clone());
+    player::spawn_media_event_pump(shared.clone());
     video::spawn_convert_thread(shared.clone());
     // Probe the initial source while rust-glass creates the renderer. Start
     // its playback clock only when the window can show the first picture.
@@ -63,6 +65,9 @@ fn main() {
             }
         });
     }
+    // Folder metadata, previews and update checks can start after the
+    // initial file has been handed off to the opener.
+    player::spawn_background_pumps(shared.clone());
     if let Some(event) = event {
         *shared.watcher.lock().unwrap() = Some(instance::Watcher::start(event, &shared));
     }
@@ -74,7 +79,11 @@ fn main() {
         icon: ui::brand::window_icon(),
         ..Default::default()
     };
-    if let Err(error) = rust_glass::run(options, app) {
+    #[cfg(era_stream_uploads)]
+    let result = rust_glass::app::run_prepared(options, app, graphics);
+    #[cfg(not(era_stream_uploads))]
+    let result = rust_glass::run(options, app);
+    if let Err(error) = result {
         eprintln!("Era exited with an error: {error}");
     }
     player::finish_shutdown(&shared);

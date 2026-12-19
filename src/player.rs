@@ -116,9 +116,8 @@ pub fn shutdown(shared: &Shared) {
     }
 }
 
-/// Starts every background pump.
-pub fn spawn_pumps(shared: Arc<Shared>) {
-    spawn_media_event_pump(shared.clone());
+/// Start after the event subscription and initial open have been dispatched.
+pub fn spawn_background_pumps(shared: Arc<Shared>) {
     spawn_time_pump(shared.clone());
     spawn_subtitle_pump(shared.clone());
     spawn_preview_worker(shared.clone());
@@ -207,6 +206,9 @@ pub fn open_when_ready(
     }
     let switch = shared.sequence.switching.lock().map_err(|_| "Cannot switch source")?;
     let settings = shared.settings.get();
+    // Only an initial local file can have a window still waiting for graphics.
+    let prime = window.is_some() && Path::new(source).is_file();
+    shared.prime_on_probe.store(prime, Ordering::Release);
     // Load failures — an unsupported format, a missing file — surface as a
     // notification instead of the controller's error strip, so a bad file
     // never reads as a broken player.
@@ -1047,9 +1049,31 @@ fn on_source_probed(shared: &Shared, info: &MediaInfo) {
             first
         })
         .unwrap_or(false);
+    // The seek bar can use the duration as soon as this probe is accepted.
+    // Later track probes must not reset the current position.
+    if first_probe && let Ok(mut time) = shared.time.lock() {
+        *time = PlayerTime {
+            position: 0.0,
+            duration: info.duration_micros.unwrap_or(0).max(0) as f64 / 1_000_000.0,
+        };
+    }
     publish_kind(shared, kind);
     drop(current);
     if first_probe {
+        // Decode from the original packets as soon as the probe confirms a
+        // simple video. Resumes, offset streams and track choices still seek.
+        if shared.prime_on_probe.swap(false, Ordering::AcqRel)
+            && kind == MediaKind::Video
+            && info.duration_micros.is_some_and(|us| us >= 2_000_000)
+            && starts_at_zero(info, &info.source_uri)
+            && shared.library.resume_seconds(&info.source_uri).is_none()
+            && let Ok(runtime) = shared.runtime.lock()
+            && runtime.playback_state() == PlaybackState::Loading
+            && shared.current_source() == info.source_uri
+        {
+            // The normal play command still works when no prime is available.
+            let _ = runtime.prime_video();
+        }
         shared.notify(
             match kind {
                 MediaKind::Video => "Video loaded",
@@ -1064,7 +1088,8 @@ fn on_source_probed(shared: &Shared, info: &MediaInfo) {
     }
 }
 
-fn spawn_media_event_pump(shared: Arc<Shared>) {
+/// Subscribe before submitting the first file so a fast probe cannot be lost.
+pub fn spawn_media_event_pump(shared: Arc<Shared>) {
     let events = match shared.runtime.lock() {
         Ok(runtime) => runtime.subscribe(),
         Err(_) => {
@@ -1137,7 +1162,7 @@ fn spawn_time_pump(shared: Arc<Shared>) {
             std::thread::sleep(Duration::from_millis(250));
             if shared.sequence.active() { continue; }
             let mut finished = false;
-            let time = {
+            let time_changed = {
                 // A seek holds the lock while it flushes; skip that tick.
                 let Ok(runtime) = shared.runtime.try_lock() else {
                     continue;
@@ -1175,7 +1200,17 @@ fn spawn_time_pump(shared: Arc<Shared>) {
                         finished = true;
                     }
                 }
-                time
+                // Publish before releasing the runtime lock. Otherwise a
+                // new file can publish its duration and be overwritten here.
+                if let Some(time) = time
+                    && let Ok(mut slot) = shared.time.lock()
+                    && *slot != time
+                {
+                    *slot = time;
+                    true
+                } else {
+                    false
+                }
             };
             if finished
                 && shared.settings.get().autoplay
@@ -1183,12 +1218,8 @@ fn spawn_time_pump(shared: Arc<Shared>) {
             {
                 advance_playlist(shared.clone(), 1);
             }
-            if let Some(time) = time {
-                if let Ok(mut slot) = shared.time.lock() && *slot != time {
-                    *slot = time;
-                    drop(slot);
-                    shared.wake();
-                }
+            if time_changed {
+                shared.wake();
             }
         }
     });
