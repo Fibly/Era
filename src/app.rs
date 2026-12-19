@@ -395,6 +395,13 @@ impl App for EraApp {
                     self.pill.timeline_active(),
                 ));
         self.controls_visible = visible;
+        // Sample the clock on frames we already draw. Keep the last snapshot
+        // during a blocking seek and leave sequence timing to its own player.
+        if visible && self.playing && !self.shared.sequence.active()
+            && let Ok(runtime) = self.shared.runtime.try_lock()
+        {
+            self.time.position = runtime.position().as_micros() as f64 / 1_000_000.0;
+        }
         pill::draw(
             ctx,
             screen,

@@ -49,12 +49,52 @@ fn settings_keyboard_and_toast_lifetime() {
 }
 
 #[test]
+#[ignore = "Set ERA_BENCH_VIDEO to a zero-based local video at least two seconds long"]
+fn first_picture_precedes_playback_and_survives_handoff() {
+    use crate::state::VideoUpdate;
+    use media_playback_engine::engine::PlaybackState;
+    let source = std::env::var("ERA_BENCH_VIDEO").unwrap();
+    let shared = Arc::new(Shared::new(None));
+    player::spawn_media_event_pump(shared.clone());
+    // Leave the 250 ms progress worker off to verify the probe itself updates the bar.
+    crate::video::spawn_convert_thread(shared.clone());
+    let (ready, window) = mpsc::channel();
+    let worker = shared.clone();
+    let open = std::thread::spawn(move || {
+        player::open_when_ready(&worker, &source, Some(window)).unwrap();
+    });
+    let wait_for_frame = || {
+        let start = Instant::now();
+        while !matches!(shared.video.take(), Some(VideoUpdate::Show(_))) {
+            assert!(start.elapsed() < Duration::from_secs(5), "No video frame");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait_for_frame();
+    assert!(shared.time.lock().unwrap().duration >= 2.0);
+    assert_eq!(
+        shared.runtime.lock().unwrap().playback_state(),
+        PlaybackState::Paused
+    );
+    assert!(!shared.playing.load(Ordering::Acquire));
+    ready.send(()).unwrap();
+    open.join().unwrap();
+    wait_for_frame();
+    assert_eq!(
+        shared.runtime.lock().unwrap().playback_state(),
+        PlaybackState::Playing
+    );
+    player::shutdown(&shared);
+}
+
+#[test]
 #[ignore = "Set ERA_BENCH_VIDEO to a short local video and run in a fresh process"]
 fn measure_first_picture() {
     let path = std::env::var("ERA_BENCH_VIDEO").expect("Provide a local test video");
     assert!(std::path::Path::new(&path).is_file());
     let shared = Arc::new(Shared::new(None));
-    player::spawn_pumps(shared.clone());
+    player::spawn_media_event_pump(shared.clone());
+    player::spawn_background_pumps(shared.clone());
     crate::video::spawn_convert_thread(shared.clone());
     let start = Instant::now();
     player::open_source(&shared, &path).unwrap();
@@ -81,7 +121,8 @@ fn audio_probe_wins_while_waiting_for_window() {
     let source = std::env::var("ERA_AUDIO_ONLY_MP4").unwrap();
     assert_eq!(crate::formats::classify(&source, None), MediaKind::Video);
     let shared = Arc::new(Shared::new(None));
-    player::spawn_pumps(shared.clone());
+    player::spawn_media_event_pump(shared.clone());
+    player::spawn_background_pumps(shared.clone());
     let (ready, window) = mpsc::channel();
     let worker = shared.clone();
     let open = std::thread::spawn(move || {
@@ -103,7 +144,8 @@ fn audio_probe_wins_while_waiting_for_window() {
 fn measure_probed_start() {
     let path = std::env::var("ERA_BENCH_VIDEO").unwrap();
     let shared = Arc::new(Shared::new(None));
-    player::spawn_pumps(shared.clone());
+    player::spawn_media_event_pump(shared.clone());
+    player::spawn_background_pumps(shared.clone());
     crate::video::spawn_convert_thread(shared.clone());
     let (ready, window) = mpsc::channel();
     let worker = shared.clone();
@@ -126,41 +168,4 @@ fn measure_probed_start() {
     open.join().unwrap();
     player::shutdown(&shared);
     eprintln!("window ready to first RGBA {first:?}");
-}
-
-#[test]
-#[ignore = "Set ERA_BENCH_VIDEO to a zero-based local video at least two seconds long"]
-fn first_picture_precedes_playback_and_survives_handoff() {
-    use crate::state::VideoUpdate;
-    use media_playback_engine::engine::PlaybackState;
-    let source = std::env::var("ERA_BENCH_VIDEO").unwrap();
-    let shared = Arc::new(Shared::new(None));
-    player::spawn_pumps(shared.clone());
-    crate::video::spawn_convert_thread(shared.clone());
-    let (ready, window) = mpsc::channel();
-    let worker = shared.clone();
-    let open = std::thread::spawn(move || {
-        player::open_when_ready(&worker, &source, Some(window)).unwrap();
-    });
-    let wait_for_frame = || {
-        let start = Instant::now();
-        while !matches!(shared.video.take(), Some(VideoUpdate::Show(_))) {
-            assert!(start.elapsed() < Duration::from_secs(5), "No video frame");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    };
-    wait_for_frame();
-    assert_eq!(
-        shared.runtime.lock().unwrap().playback_state(),
-        PlaybackState::Paused
-    );
-    assert!(!shared.playing.load(Ordering::Acquire));
-    ready.send(()).unwrap();
-    open.join().unwrap();
-    wait_for_frame();
-    assert_eq!(
-        shared.runtime.lock().unwrap().playback_state(),
-        PlaybackState::Playing
-    );
-    player::shutdown(&shared);
 }

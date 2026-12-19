@@ -116,9 +116,8 @@ pub fn shutdown(shared: &Shared) {
     }
 }
 
-/// Starts every background pump.
-pub fn spawn_pumps(shared: Arc<Shared>) {
-    spawn_media_event_pump(shared.clone());
+/// Start after the event subscription and initial open have been dispatched.
+pub fn spawn_background_pumps(shared: Arc<Shared>) {
     spawn_time_pump(shared.clone());
     spawn_subtitle_pump(shared.clone());
     spawn_preview_worker(shared.clone());
@@ -1050,6 +1049,14 @@ fn on_source_probed(shared: &Shared, info: &MediaInfo) {
             first
         })
         .unwrap_or(false);
+    // The seek bar can use the duration as soon as this probe is accepted.
+    // Later track probes must not reset the current position.
+    if first_probe && let Ok(mut time) = shared.time.lock() {
+        *time = PlayerTime {
+            position: 0.0,
+            duration: info.duration_micros.unwrap_or(0).max(0) as f64 / 1_000_000.0,
+        };
+    }
     publish_kind(shared, kind);
     drop(current);
     if first_probe {
@@ -1081,7 +1088,8 @@ fn on_source_probed(shared: &Shared, info: &MediaInfo) {
     }
 }
 
-fn spawn_media_event_pump(shared: Arc<Shared>) {
+/// Subscribe before submitting the first file so a fast probe cannot be lost.
+pub fn spawn_media_event_pump(shared: Arc<Shared>) {
     let events = match shared.runtime.lock() {
         Ok(runtime) => runtime.subscribe(),
         Err(_) => {
@@ -1154,7 +1162,7 @@ fn spawn_time_pump(shared: Arc<Shared>) {
             std::thread::sleep(Duration::from_millis(250));
             if shared.sequence.active() { continue; }
             let mut finished = false;
-            let time = {
+            let time_changed = {
                 // A seek holds the lock while it flushes; skip that tick.
                 let Ok(runtime) = shared.runtime.try_lock() else {
                     continue;
@@ -1192,7 +1200,17 @@ fn spawn_time_pump(shared: Arc<Shared>) {
                         finished = true;
                     }
                 }
-                time
+                // Publish before releasing the runtime lock. Otherwise a
+                // new file can publish its duration and be overwritten here.
+                if let Some(time) = time
+                    && let Ok(mut slot) = shared.time.lock()
+                    && *slot != time
+                {
+                    *slot = time;
+                    true
+                } else {
+                    false
+                }
             };
             if finished
                 && shared.settings.get().autoplay
@@ -1200,12 +1218,8 @@ fn spawn_time_pump(shared: Arc<Shared>) {
             {
                 advance_playlist(shared.clone(), 1);
             }
-            if let Some(time) = time {
-                if let Ok(mut slot) = shared.time.lock() && *slot != time {
-                    *slot = time;
-                    drop(slot);
-                    shared.wake();
-                }
+            if time_changed {
+                shared.wake();
             }
         }
     });
