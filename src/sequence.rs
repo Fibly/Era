@@ -415,7 +415,9 @@ impl Playback {
             let next = if redraw { self.index } else { self.index + 1 };
             if !matches!(pending, Some((index, _)) if index == next) {
                 drop(pending.take());
-                let frame = color::decode(&self.paths[next], self.transform.as_ref());
+                let frame = color::decode_reusing(
+                    &self.paths[next], self.transform.as_ref(), shared.video.take_pixels(),
+                );
                 pending = Some((next, frame));
             }
             let speed = shared.settings.get().playback_speed.clamp(0.25, 4.0);
