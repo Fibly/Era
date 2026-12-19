@@ -320,7 +320,10 @@ pub fn toggle_playback(shared: &Shared) -> Result<(), String> {
         .runtime
         .lock()
         .map_err(|_| "Media engine state is unavailable.".to_string())?;
-    if shared.finished.load(Ordering::Acquire) {
+    let paused_at_end = runtime.playback_state() == PlaybackState::Paused
+        && runtime.media_info().and_then(|info| info.duration_micros)
+            .is_some_and(|end| end > 0 && runtime.position().as_micros() >= end);
+    if paused_at_end || shared.finished.load(Ordering::Acquire) {
         rewind(shared, &runtime)
     } else if runtime.playback_state() == PlaybackState::Playing {
         runtime.pause().map_err(|error| format!("Could not pause playback: {error}"))
@@ -1368,6 +1371,36 @@ mod transport_tests {
 
     #[test]
     #[ignore = "Requires ERA_BENCH_VIDEO and FFmpeg"]
+    fn autoplay_stops_at_the_last_file_and_replay_stays_there() {
+        let fixture = std::env::var("ERA_BENCH_VIDEO").unwrap();
+        let folder = std::env::temp_dir().join(format!("era-playlist-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let first = folder.join("episode1.mp4");
+        let second = folder.join("episode2.mp4");
+        std::fs::copy(&fixture, &first).unwrap();
+        std::fs::copy(&fixture, &second).unwrap();
+        let shared = Arc::new(Shared::new(None));
+        spawn_media_event_pump(shared.clone());
+        spawn_time_pump(shared.clone());
+        video::spawn_convert_thread(shared.clone());
+        open_source(&shared, first.to_str().unwrap()).unwrap();
+        wait_until(|| shared.time.lock().unwrap().duration > 1.0);
+        let end = shared.time.lock().unwrap().duration;
+        seek_media(&shared, end - 0.35).unwrap();
+        wait_until(|| shared.current_source() == second.to_string_lossy()
+            && shared.playing.load(Ordering::Acquire));
+        seek_media(&shared, end - 0.35).unwrap();
+        wait_until(|| shared.finished.load(Ordering::Acquire));
+        assert!(shared.take_toasts().iter().all(|toast| toast.title != "No next file"));
+        toggle_playback(&shared).unwrap();
+        wait_until(|| shared.runtime.lock().unwrap().position().as_micros() < 1_000_000);
+        assert_eq!(shared.current_source(), second.to_string_lossy());
+        shutdown(&shared);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Requires ERA_BENCH_VIDEO and FFmpeg"]
     fn loop_overrides_autoplay_then_play_rewinds() {
         let source = std::env::var("ERA_BENCH_VIDEO").unwrap();
         let shared = Arc::new(Shared::new(None));
@@ -1389,6 +1422,11 @@ mod transport_tests {
         set_autoplay(&shared, false);
         seek_media(&shared, end - 0.4).unwrap();
         wait_until(|| shared.finished.load(Ordering::Acquire));
+        toggle_playback(&shared).unwrap();
+        wait_until(|| position() < 1_000_000 && shared.playing.load(Ordering::Acquire));
+        assert_eq!(shared.current_source(), source);
+        toggle_playback(&shared).unwrap();
+        seek_media(&shared, end).unwrap();
         toggle_playback(&shared).unwrap();
         wait_until(|| position() < 1_000_000 && shared.playing.load(Ordering::Acquire));
         assert_eq!(shared.current_source(), source);
