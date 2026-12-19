@@ -1,0 +1,261 @@
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -107,6 +107,10 @@
+     /// shown. It gives the platform handle for calls rust-glass does not make
+     /// itself, through `winit::raw_window_handle::HasWindowHandle`.
+     fn window_created(&mut self, _window: &winit::window::Window) {}
++
++    /// Offer a decoded first picture while the graphics driver loads.
++    /// Return true when done, including when no picture is expected.
++    fn initial_picture(&mut self, _window: &Window) -> bool { true }
+ }
+
+ /// An image for the window and the task bar, in RGBA order with 8 bits per
+@@ -233,7 +237,31 @@
+     ime: Option<Rect>,
+ }
+
++// A Vulkan swapchain can take hundreds of milliseconds to create.
++// Keep processing window events during that work, including early closes.
++struct Opening {
++    window: Arc<Window>,
++    access: accesskit_winit::Adapter,
++    worker: Option<std::thread::JoinHandle<Graphics>>,
++    closing: bool,
++}
++
++struct Graphics {
++    gpu: Gpu,
++    surface: wgpu::Surface<'static>,
++    config: wgpu::SurfaceConfiguration,
++    renderer: Renderer,
++}
++
++impl Graphics {
++    fn attach(self, window: Arc<Window>, access: accesskit_winit::Adapter) -> Live {
++        let Self { gpu, surface, config, renderer } = self;
++        Live { window, gpu, surface, config, renderer, cursor: Cursor::Default, access, ime: None }
++    }
++}
++
+ struct Host<A: App> {
++    opening: Option<Opening>,
+     app: A,
+     ctx: Context,
+     fonts: Option<std::thread::JoinHandle<PreparedFonts>>,
+@@ -257,7 +285,7 @@
+ }
+
+ /// Start loading Vulkan while the application initializes its media engine.
+-/// The UI thread still owns the window and selects a compatible adapter.
++/// The UI thread still owns the window.
+ pub struct GraphicsStartup(Option<std::thread::JoinHandle<wgpu::Instance>>);
+
+ impl GraphicsStartup {
+@@ -299,6 +327,7 @@
+     // Resolve the UI fonts while the main thread initializes graphics.
+     let fonts = std::thread::spawn(PreparedFonts::load);
+     let mut host = Host {
++        opening: None,
+         app,
+         ctx: Context::with_text(TextEngine::with_fonts(fontdb::Database::new())),
+         fonts: Some(fonts),
+@@ -327,7 +356,7 @@
+ }
+
+ impl<A: App> Host<A> {
+-    fn create(&mut self, el: &ActiveEventLoop) -> Result<Live, String> {
++    fn create(&mut self, el: &ActiveEventLoop) -> Result<Option<Live>, String> {
+         let o = &self.options;
+         let attrs = Window::default_attributes()
+             .with_title(&o.title)
+@@ -353,6 +382,36 @@
+         // Must exist before the window is shown.
+         let access = accesskit_winit::Adapter::with_event_loop_proxy(el, &window, self.proxy.clone());
+         fit_on_screen(&window);
++        self.app.window_created(&window);
++        // Offer the first picture only while the driver is still loading.
++        // Empty windows and other apps decline on the first call.
++        let mut pending = o.visible;
++        if o.visible && let Some(loader) = &self.graphics.0 {
++            while !loader.is_finished() {
++                if self.app.initial_picture(&window) {
++                    pending = false;
++                    break;
++                }
++                std::thread::sleep(Duration::from_millis(2));
++            }
++        }
++        if pending {
++            self.app.initial_picture(&window);
++        }
++        if window.is_visible() == Some(true) {
++            self.opening = Some(Opening { window, access, worker: None, closing: false });
++            return Ok(None);
++        }
++        let (gpu, surface, config) = self.connect(&window)?;
++        Ok(Some(Self::prepare(gpu, surface, config).attach(window, access)))
++    }
++
++    // winit only exposes the window handle on the owning thread.
++    fn connect(
++        &mut self,
++        window: &Arc<Window>,
++    ) -> Result<(Gpu, wgpu::Surface<'static>, wgpu::SurfaceConfiguration), String> {
++        let o = &self.options;
+         // Probing DX12 as well as Vulkan is expensive on Windows. Keep
+         // explicit backend choices and fall back if Vulkan cannot present.
+         let connect = |instance: wgpu::Instance| {
+@@ -385,8 +444,6 @@
+             .copied()
+             .find(|f| matches!(f, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm))
+             .unwrap_or(caps.formats[0]);
+-        // Apply custom chrome before sizing the first swapchain.
+-        self.app.window_created(&window);
+         let size = window.inner_size();
+         let mut config = surface
+             .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
+@@ -395,18 +452,38 @@
+         config.present_mode =
+             if o.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+         config.desired_maximum_frame_latency = 1;
+-        // Keep swapchain creation on the window thread. Prepare pipelines
+-        // independently before any frame commands can be submitted.
++        Ok((gpu, surface, config))
++    }
++
++    fn prepare(gpu: Gpu, surface: wgpu::Surface<'static>, config: wgpu::SurfaceConfiguration) -> Graphics {
++        let format = config.format;
++        // Build pipelines in parallel with the swapchain before submitting frames.
+         let renderer = std::thread::scope(|scope| {
+             let pipelines = scope.spawn(|| Renderer::new(&gpu, format));
+             surface.configure(&gpu.device, &config);
+             pipelines.join().expect("renderer initialization failed")
+         });
++        Graphics { gpu, surface, config, renderer }
++    }
++
++    fn show(&mut self, el: &ActiveEventLoop, live: Live) {
+         if let Some(fonts) = self.fonts.take() {
+-            fonts.join().map_err(|_| "font discovery failed")?.install(&mut self.ctx.text);
+-        }
+-        log::info!("rendering on {}", gpu.describe());
+-        Ok(Live { window, gpu, surface, config, renderer, cursor: Cursor::Default, access, ime: None })
++            let Ok(fonts) = fonts.join() else {
++                self.error = Some("font discovery failed".into());
++                el.exit();
++                return;
++            };
++            fonts.install(&mut self.ctx.text);
++        }
++        log::info!("rendering on {}", live.gpu.describe());
++        self.live = Some(live);
++        self.app.setup(&mut self.ctx);
++        self.frame();
++        if let Some(l) = &self.live && self.options.visible {
++            l.window.set_visible(true);
++        }
++        self.redraw = true;
++        self.run_commands(el);
+     }
+
+     fn frame(&mut self) {
+@@ -632,22 +709,12 @@
+     }
+
+     fn resumed(&mut self, el: &ActiveEventLoop) {
+-        if self.live.is_some() {
++        if self.live.is_some() || self.opening.is_some() {
+             return;
+         }
+         match self.create(el) {
+-            Ok(l) => {
+-                self.live = Some(l);
+-                self.app.setup(&mut self.ctx);
+-                self.frame();
+-                if let Some(l) = &self.live
+-                    && self.options.visible
+-                {
+-                    l.window.set_visible(true);
+-                }
+-                self.redraw = true;
+-                self.run_commands(el);
+-            }
++            Ok(Some(live)) => self.show(el, live),
++            Ok(None) => {}
+             Err(e) => {
+                 self.error = Some(e);
+                 el.exit();
+@@ -656,10 +723,22 @@
+     }
+
+     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, ev: WindowEvent) {
++        if let Some(opening) = &mut self.opening {
++            opening.access.process_event(&opening.window, &ev);
++            if opening.closing { return; }
++            if matches!(ev, WindowEvent::CloseRequested) {
++                if self.app.close_requested(&mut self.ctx) {
++                    opening.closing = true;
++                }
++                return;
++            }
++        }
+         if let Some(l) = &mut self.live {
+             l.access.process_event(&l.window, &ev);
+         }
+-        let ppp = self.live.as_ref().map_or(1.0, |l| l.window.scale_factor());
++        let ppp = self.live.as_ref().map(|l| &l.window)
++            .or_else(|| self.opening.as_ref().map(|o| &o.window))
++            .map_or(1.0, |window| window.scale_factor());
+         let mut dirty = true;
+         let label = match &ev {
+             WindowEvent::MouseInput { state: ElementState::Pressed, .. } => "press",
+@@ -767,6 +846,48 @@
+     }
+
+     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
++        if let Some(mut opening) = self.opening.take() {
++            // Stay responsive while waiting for Vulkan. A close during this
++            // stage can skip adapter, device and swapchain creation entirely.
++            if !opening.closing && opening.worker.is_none()
++                && self.graphics.0.as_ref().is_none_or(|loader| loader.is_finished())
++            {
++                let (gpu, surface, config) = match self.connect(&opening.window) {
++                    Ok(parts) => parts,
++                    Err(err) => {
++                        self.error = Some(err);
++                        el.exit();
++                        return;
++                    }
++                };
++                let proxy = self.proxy.clone();
++                opening.worker = Some(std::thread::spawn(move || {
++                    let graphics = Self::prepare(gpu, surface, config);
++                    let _ = proxy.send_event(HostEvent::Wake);
++                    graphics
++                }));
++            }
++            // Never join a driver waiting on synchronous window messages.
++            if self.graphics.0.as_ref().is_some_and(|l| !l.is_finished())
++                || opening.worker.as_ref().is_some_and(|w| !w.is_finished())
++                || (!opening.closing && self.fonts.as_ref().is_some_and(|f| !f.is_finished()))
++            {
++                self.opening = Some(opening);
++                el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(4)));
++                return;
++            }
++            if opening.closing {
++                el.exit();
++                return;
++            }
++            let Opening { window, access, worker, .. } = opening;
++            let Ok(graphics) = worker.expect("graphics worker started").join() else {
++                self.error = Some("graphics setup failed".into());
++                el.exit();
++                return;
++            };
++            self.show(el, graphics.attach(window, access));
++        }
+         self.run_commands(el);
+         let Some(live) = &mut self.live else { return };
+         let now = Instant::now();

@@ -127,3 +127,40 @@ fn measure_probed_start() {
     player::shutdown(&shared);
     eprintln!("window ready to first RGBA {first:?}");
 }
+
+#[test]
+#[ignore = "Set ERA_BENCH_VIDEO to a zero-based local video at least two seconds long"]
+fn first_picture_precedes_playback_and_survives_handoff() {
+    use crate::state::VideoUpdate;
+    use media_playback_engine::engine::PlaybackState;
+    let source = std::env::var("ERA_BENCH_VIDEO").unwrap();
+    let shared = Arc::new(Shared::new(None));
+    player::spawn_pumps(shared.clone());
+    crate::video::spawn_convert_thread(shared.clone());
+    let (ready, window) = mpsc::channel();
+    let worker = shared.clone();
+    let open = std::thread::spawn(move || {
+        player::open_when_ready(&worker, &source, Some(window)).unwrap();
+    });
+    let wait_for_frame = || {
+        let start = Instant::now();
+        while !matches!(shared.video.take(), Some(VideoUpdate::Show(_))) {
+            assert!(start.elapsed() < Duration::from_secs(5), "No video frame");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    wait_for_frame();
+    assert_eq!(
+        shared.runtime.lock().unwrap().playback_state(),
+        PlaybackState::Paused
+    );
+    assert!(!shared.playing.load(Ordering::Acquire));
+    ready.send(()).unwrap();
+    open.join().unwrap();
+    wait_for_frame();
+    assert_eq!(
+        shared.runtime.lock().unwrap().playback_state(),
+        PlaybackState::Playing
+    );
+    player::shutdown(&shared);
+}

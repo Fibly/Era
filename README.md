@@ -112,9 +112,9 @@ location first.
 
 You need Rust 1.90+ (the project pins a recent stable toolchain), a GPU with
 Vulkan or DirectX 12, FFmpeg development libraries for the `ffmpeg-next`
-crate, and LLVM for bindgen. Check out [Photon](https://github.com/moonshift-studio/Photon) with
-[RgbaConverter::convert_owned](https://github.com/moonshift-studio/Photon/pull/1)
-as a sibling folder named `Video Rendering Pipeline`. From the Era directory in PowerShell run
+crate, and LLVM for bindgen. Check out [Photon](https://github.com/moonshift-studio/Photon)
+as a sibling folder named `Video Rendering Pipeline`. The player needs a version
+with `prime_video` and `RgbaConverter::recycle_buffer`. From the Era directory in PowerShell run
 
 ```
 ./scripts/build-player.ps1
@@ -131,8 +131,13 @@ PowerShell with Git installed. It applies the version-checked patches in
 and delegates to `build-player.ps1` when that script is present. The
 release tries hardware Vulkan before normal adapter selection and respects
 `WGPU_BACKEND`. Font discovery and the first font matches run during
-graphics setup. The upload filter preserves the full mip chain. Plain
-Cargo builds use the upstream crates.
+graphics setup. Eligible local videos show a paused first picture during
+graphics initialization. Playback and audio start once the player is ready.
+
+The optimized renderer reuses matching video textures and returns pixel
+buffers to Photon after upload. For images of at least 131,072 pixels, the
+GPU builds the full mip chain with the same RGBA8 rounding as the CPU
+filter. Plain Cargo builds use the upstream renderer.
 
 The binary lands at `target/release/era.exe`. Run `cargo test` for the unit
 tests (format classification, playlist naming, and the aspect-lock math).

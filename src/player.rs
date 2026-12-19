@@ -207,6 +207,9 @@ pub fn open_when_ready(
     }
     let switch = shared.sequence.switching.lock().map_err(|_| "Cannot switch source")?;
     let settings = shared.settings.get();
+    // Only an initial local file can have a window still waiting for graphics.
+    let prime = window.is_some() && Path::new(source).is_file();
+    shared.prime_on_probe.store(prime, Ordering::Release);
     // Load failures — an unsupported format, a missing file — surface as a
     // notification instead of the controller's error strip, so a bad file
     // never reads as a broken player.
@@ -1050,6 +1053,20 @@ fn on_source_probed(shared: &Shared, info: &MediaInfo) {
     publish_kind(shared, kind);
     drop(current);
     if first_probe {
+        // Decode from the original packets as soon as the probe confirms a
+        // simple video. Resumes, offset streams and track choices still seek.
+        if shared.prime_on_probe.swap(false, Ordering::AcqRel)
+            && kind == MediaKind::Video
+            && info.duration_micros.is_some_and(|us| us >= 2_000_000)
+            && starts_at_zero(info, &info.source_uri)
+            && shared.library.resume_seconds(&info.source_uri).is_none()
+            && let Ok(runtime) = shared.runtime.lock()
+            && runtime.playback_state() == PlaybackState::Loading
+            && shared.current_source() == info.source_uri
+        {
+            // The normal play command still works when no prime is available.
+            let _ = runtime.prime_video();
+        }
         shared.notify(
             match kind {
                 MediaKind::Video => "Video loaded",
