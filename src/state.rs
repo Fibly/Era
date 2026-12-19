@@ -219,6 +219,8 @@ pub struct Shared {
     pub prime_on_probe: AtomicBool,
     pub last_probed_kind: Mutex<MediaKind>,
     pub demux_eof: AtomicBool,
+    /// True while the engine reports that playback is buffering.
+    pub buffering: AtomicBool,
     pub subtitles_enabled: AtomicBool,
     pub error: Mutex<Option<String>>,
     pub settings: SettingsStore,
@@ -226,6 +228,14 @@ pub struct Shared {
     pub playlist: Mutex<crate::library::Playlist>,
     /// Registered series with per-file metadata and resume positions.
     pub library: crate::media_library::LibraryStore,
+    /// Saved Jellyfin and custom stream sources.
+    pub sources: crate::sources::SourcesStore,
+    /// Background Jellyfin catalog, detail, image and progress workers.
+    pub jellyfin: crate::jellyfin::JellyfinStore,
+    /// The active source-aware playback session.
+    pub playback: Mutex<Option<crate::playback::PlaybackSession>>,
+    /// Shared disk cache for range-capable remote streams.
+    pub source_cache: Option<Arc<media_playback_engine::cache::SourceCache>>,
     /// True while the library page covers the player.
     pub library_open: AtomicBool,
     pub preview: PreviewChannel,
@@ -258,6 +268,15 @@ impl Shared {
         // The runtime flags start from the persisted settings, so features
         // like dynamic fullscreen work from the first launch.
         let loaded = settings.get();
+        let sources = crate::sources::SourcesStore::load(data_dir.as_deref());
+        let jellyfin = crate::jellyfin::JellyfinStore::new(data_dir.clone(), sources.clone());
+        let source_cache = data_dir.as_ref().and_then(|dir| {
+            let config = media_playback_engine::cache::SourceCacheConfig {
+                directory: dir.join("cache").join("source"),
+                ..Default::default()
+            };
+            media_playback_engine::cache::SourceCache::new(config).ok()
+        });
         Self {
             runtime: Mutex::new(wiring.runtime),
             watcher: Mutex::new(None),
@@ -279,12 +298,17 @@ impl Shared {
             prime_on_probe: AtomicBool::new(false),
             last_probed_kind: Mutex::new(MediaKind::Video),
             demux_eof: AtomicBool::new(false),
+            buffering: AtomicBool::new(false),
             subtitles_enabled: AtomicBool::new(loaded.subtitles_enabled),
             error: Mutex::new(None),
             settings,
             profiles: crate::library::ProfileStore::load(data_dir.as_deref()),
             playlist: Mutex::new(crate::library::Playlist::default()),
             library: crate::media_library::LibraryStore::load(data_dir.as_deref()),
+            sources,
+            jellyfin,
+            playback: Mutex::new(None),
+            source_cache,
             library_open: AtomicBool::new(false),
             preview: PreviewChannel::default(),
             update: Mutex::new(None),
@@ -317,6 +341,7 @@ impl Shared {
     }
 
     pub fn store_waker(&self, waker: Waker) {
+        self.jellyfin.set_waker(waker.clone());
         if let Ok(mut slot) = self.waker.lock() {
             *slot = Some(waker);
         }

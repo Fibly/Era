@@ -1152,6 +1152,7 @@ dependencies = [
  "rayon",
  "rfd",
  "rust-glass",
+ "rustls",
  "serde",
  "serde_json",
  "ureq",
