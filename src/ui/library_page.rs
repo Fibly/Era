@@ -370,20 +370,18 @@ fn rename_sheet(
     name: &mut String,
     actions: &mut Vec<Action>,
 ) {
-    // Title, name field, footer: the analytic seed of the measured gaps.
     // The two closures share the editable name through a cell.
     let name = std::cell::RefCell::new(name);
-    sheet::with_footer(
+    let dismissed = sheet::with_footer(
         ctx,
         area,
         "library-rename",
-        380.0,
-        208.0,
+        420.0,
+        200.0,
+        "Rename series",
         |ui| {
-            let st = TextStyle::new(16.0).weight(Weight::Bold);
-            ui.styled_text("Rename series", st, ui.surface.text_color());
-            ui.space(14.0);
-            ui.add(TextEdit::new(&mut name.borrow_mut()).hint("Series name"));
+            let width = ui.available_width();
+            ui.add(TextEdit::new(&mut name.borrow_mut()).hint("Series name").width(width));
         },
         |ui| {
             ui.horizontal_right(|ui| {
@@ -400,6 +398,9 @@ fn rename_sheet(
             });
         },
     );
+    if dismissed {
+        actions.push(Action::CancelRename);
+    }
 }
 
 /// A sidebar destination with an icon tile, like the settings window's.
@@ -1280,22 +1281,30 @@ fn kind_sheet(
     state: &mut LibraryUi,
     actions: &mut Vec<Action>,
 ) {
-    sheet::show(ctx, area, "library-pick", 400.0, 240.0, |ui| {
-        let st = TextStyle::new(16.0).weight(Weight::Bold);
-        ui.styled_text("Add to Library", st, ui.surface.text_color());
-        ui.space(2.0);
-        ui.secondary("What are you adding?");
-        ui.space(12.0);
-        if kind_tile(ui, Id::new("library-pick.season"), Icon::Folder, "Season", "A folder of episodes") {
-            actions.push(Action::PickSeasonFolder { series: series.clone() });
-            state.close_pick();
-        }
-        ui.space(8.0);
-        if kind_tile(ui, Id::new("library-pick.movie"), Icon::Play, "Movie", "A single video file") {
-            actions.push(Action::PickMovieFile { series: series.clone() });
-            state.close_pick();
-        }
-    });
+    let dismissed = sheet::show(
+        ctx,
+        area,
+        "library-pick",
+        440.0,
+        290.0,
+        "Add to Library",
+        |ui| {
+            ui.secondary("What are you adding?");
+            ui.space(12.0);
+            if kind_tile(ui, Id::new("library-pick.season"), Icon::Folder, "Season", "A folder of episodes") {
+                actions.push(Action::PickSeasonFolder { series: series.clone() });
+                state.close_pick();
+            }
+            ui.space(8.0);
+            if kind_tile(ui, Id::new("library-pick.movie"), Icon::Play, "Movie", "A single video file") {
+                actions.push(Action::PickMovieFile { series: series.clone() });
+                state.close_pick();
+            }
+        },
+    );
+    if dismissed {
+        state.close_pick();
+    }
 }
 
 /// One choice tile: an icon tile, the kind's name and what it expects.
@@ -1359,31 +1368,26 @@ fn add_sheet(
     add: &mut AddSheet,
     actions: &mut Vec<Action>,
 ) {
-    // Analytic seed: title, caption, dropdown and optional name field, plus
-    // the footer zone. The two closures share the sheet through a cell.
-    let seed = if add.series.is_none() { 282.0 } else { 226.0 };
+    // The two closures share the sheet through a cell.
     let add = std::cell::RefCell::new(add);
-    sheet::with_footer(
+    let dismissed = sheet::with_footer(
         ctx,
         area,
         "library-add",
-        440.0,
-        seed,
+        480.0,
+        300.0,
+        "Add to Library",
         |ui| {
             let add = &mut *add.borrow_mut();
-            let st = TextStyle::new(16.0).weight(Weight::Bold);
-            ui.styled_text("Add to Library", st, ui.surface.text_color());
-            ui.space(2.0);
             let kind_word = match add.kind {
                 EntryKind::Season => "Season folder",
                 EntryKind::Movie => "Movie file",
             };
-            let folder =
-                ellipsize(ui.ctx, &add.folder, &TextStyle::new(12.0), 440.0 - 52.0);
+            let width = ui.available_width();
+            let folder = ellipsize(ui.ctx, &add.folder, &TextStyle::new(12.0), width);
             ui.caption(&format!("{kind_word} \u{b7} {folder}"));
             ui.space(14.0);
             // Every control spans the sheet's width, so their edges line up.
-            let width = ui.available_width();
             let mut options: Vec<String> =
                 view.series.iter().map(|series| series.name.clone()).collect();
             options.push("New series\u{2026}".to_string());
@@ -1415,7 +1419,7 @@ fn add_sheet(
             }
             if add.series.is_none() {
                 ui.space(8.0);
-                ui.add(TextEdit::new(&mut add.new_name).hint("Series name"));
+                ui.add(TextEdit::new(&mut add.new_name).hint("Series name").width(width));
             }
         },
         |ui| {
@@ -1436,6 +1440,9 @@ fn add_sheet(
             });
         },
     );
+    if dismissed {
+        actions.push(Action::CancelAdd);
+    }
 }
 
 #[cfg(test)]
@@ -1443,27 +1450,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn add_sheet_sizes_to_its_content() {
+    fn sheets_render_without_actions() {
         let mut ctx = Context::new();
-        let mut height = 0.0_f32;
         for t in 0..8_i32 {
             ctx.begin_frame(vec2(1200.0, 800.0), 1.0, t as f64 / 60.0, &[]);
-            let area = rect(0.0, 0.0, 1200.0, 800.0);
+            let area = rect(0.0,0.0, 1200.0, 800.0);
+            let mut actions = Vec::new();
             let mut add = AddSheet {
                 folder: r"C:\Shows\Frieren\Season 2".to_string(),
                 series: None,
                 new_name: "Frieren".to_string(),
                 kind: EntryKind::Season,
             };
-            let mut actions = Vec::new();
             add_sheet(&mut ctx, area, &LibraryView::default(), &mut add, &mut actions);
-            height = ctx.try_get(Id::new(("library-add", "content-height"))).unwrap_or(0.0);
+            let mut name = "Frieren".to_string();
+            rename_sheet(&mut ctx, area, "id".to_string(), &mut name, &mut actions);
+            let mut state = LibraryUi::default();
+            kind_sheet(&mut ctx, area, &None, &mut state, &mut actions);
+            assert!(actions.is_empty());
             ctx.end_frame();
         }
-        assert!(
-            height > 120.0 && height < 320.0,
-            "the sheet should hug its content, measured {height}"
-        );
     }
 }
 
