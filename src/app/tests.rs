@@ -169,3 +169,37 @@ fn measure_probed_start() {
     player::shutdown(&shared);
     eprintln!("window ready to first RGBA {first:?}");
 }
+
+#[test]
+#[ignore = "Requires a graphics adapter and a Windows desktop"]
+fn hiding_controls_cannot_wake_themselves_under_a_parked_pointer() {
+    for (width, height) in [(760, 520), (1280, 800)] {
+        let shared = Arc::new(Shared::new(None));
+        let mut app = EraApp::new(shared.clone());
+        let mut head = Headless::new(width, height, 1.0).unwrap();
+        let center = vec2(width as f32 * 0.5, height as f32 - 50.0);
+        head.step(&mut app, 0.016, &[Event::PointerMoved(center)]);
+        head.settle(&mut app, 0.5);
+        assert!(app.controls_visible);
+        let speaker = vec2(app.pill.lang_rect.min.x - 38.0, center.y);
+        head.step(&mut app, 0.016, &[Event::PointerMoved(speaker)]);
+        head.settle(&mut app, 0.5);
+        assert!(app.pill.volume_hover);
+        if let Ok(dir) = std::env::var("ERA_TEST_CAPTURE") {
+            let path = std::path::Path::new(&dir).join(format!("volume-{width}.rgba"));
+            std::fs::write(path, head.pixels()).unwrap();
+        }
+        let below = vec2(center.x, height as f32 - 12.0);
+        head.step(&mut app, 0.016, &[Event::PointerMoved(below)]);
+        head.step(&mut app, CONTROLS_IDLE + 0.1, &[]);
+        for _ in 0..35 {
+            head.step(&mut app, 1.0 / 60.0, &[]);
+            assert!(!app.controls_visible);
+        }
+        head.step(&mut app, 0.016, &[Event::PointerMoved(center)]);
+        head.settle(&mut app, 0.5);
+        assert!(app.controls_visible);
+        assert!(!app.pill.volume_hover);
+        player::shutdown(&shared);
+    }
+}

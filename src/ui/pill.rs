@@ -14,6 +14,7 @@ pub const GUTTER: f32 = 24.0;
 pub const MAX_WIDTH: f32 = 900.0;
 pub const PAD: f32 = 8.0;
 const GAP: f32 = 10.0;
+const TIMELINE_SCALE: f32 = 0.8;
 const TIMESTAMP_WIDTH: f32 = 44.0;
 const FPS_WIDTH: f32 = 124.0;
 const VOLUME_EXPANDED: f32 = 90.0;
@@ -50,9 +51,9 @@ pub struct PendingSeek {
 }
 
 impl PillState {
-    /// True while the pill contains the pointer or was recently moved over.
+    /// Interactions keep their controls visible even when the pointer leaves.
     pub fn wants_visibility(&self, pointer_inside: bool, pointer_over: bool, quick_open: bool, recent_move: bool, scrubbing: bool) -> bool {
-        pointer_inside && (recent_move || pointer_over || quick_open || scrubbing)
+        quick_open || scrubbing || self.volume_active || (pointer_inside && (recent_move || pointer_over))
     }
 
     pub fn timeline_active(&self) -> bool {
@@ -79,6 +80,14 @@ pub fn rect_for(screen: Rect) -> Rect {
 /// for the current media kind. Returns the pill rect actually drawn.
 pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, state: &mut PillState, kind: MediaKind, playing: bool, position: f64, duration: f64, title: &str, visible: bool) {
     // Use one spring for both the glass and its contents.
+    if !visible || kind == MediaKind::Image || shared.sequence.active() {
+        state.volume_hover = false;
+        if state.volume_active {
+            state.volume_active = false;
+            state.volume_drag = None;
+            apply_volume(shared, state, state.volume_last);
+        }
+    }
     let presence = ctx.animate_bool(Id::new("pill.presence"), visible, Tuning::SMOOTH).clamp(0.0, 1.0);
     let offset = if ctx.theme.reduce_motion { 0.0 } else { (1.0 - presence) * (HEIGHT + 12.0) };
     if (presence <= 0.002 || kind == MediaKind::Image) && state.preview_active {
@@ -104,7 +113,7 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, state: &mut P
     if kind == MediaKind::Image {
         image_controls(&mut ui, shared, state);
     } else {
-        media_controls(&mut ui, shared, state, kind, playing, position, duration, title);
+        media_controls(&mut ui, shared, state, kind, playing, position, duration, title, visible);
     }
 }
 
@@ -137,7 +146,7 @@ fn image_controls(ui: &mut Ui, shared: &Arc<Shared>, state: &mut PillState) {
             &layout,
             color,
         );
-        store_trailing(ui, "pill.image-cluster", |ui| {
+        store_trailing(ui, "pill.image-cluster", 0.0, |ui| {
             ui.add_enabled(has_source, |ui| {
                 if ghost_button::show(ui, Icon::ChevronRight, "Next image").clicked() {
                     player::advance_playlist(shared.clone(), 1);
@@ -168,12 +177,18 @@ fn trailing_width(ui: &mut Ui, key: &'static str) -> f32 {
 
 /// Lays out a trailing group of widgets at the current position and stores
 /// its width for the next frame.
-fn store_trailing(ui: &mut Ui, key: &'static str, content: impl FnOnce(&mut Ui)) {
+fn store_trailing(ui: &mut Ui, key: &'static str, animated: f32, content: impl FnOnce(&mut Ui)) {
     let id = ui.make_id(key);
     let (_, rect) = ui.scope_id(id.with("scope"), |ui| {
         ui.horizontal(|ui| content(ui));
     });
-    ui.ctx.set(id, TrailingWidth(rect.width()));
+    let fixed = rect.width() - animated;
+    if let Some(TrailingWidth(previous)) = ui.ctx.try_get(id)
+        && (previous - fixed).abs() > 0.5
+    {
+        ui.ctx.request_relayout();
+    }
+    ui.ctx.set(id, TrailingWidth(fixed));
 }
 
 fn media_controls(
@@ -185,6 +200,7 @@ fn media_controls(
     position: f64,
     duration: f64,
     title: &str,
+    visible: bool,
 ) {
     let sequence = shared.sequence.active();
     let multiframe = shared.sequence.multiframe();
@@ -211,6 +227,22 @@ fn media_controls(
     let has_source = !title.is_empty();
     let mut slider_response = None;
     let fullscreen = kind == MediaKind::Video;
+    // Measure only the static controls. The slider and the remaining timeline
+    // must use the same spring sample, even when the frame rate changes.
+    let expanded = ui.ctx.animate_bool(
+        Id::new("volume.expand"),
+        state.volume_hover || state.volume_active,
+        Tuning::SMOOTH,
+    );
+    let scale = ui.ctx.pixels_per_point;
+    let volume_width = if sequence { 0.0 } else {
+        (expanded.clamp(0.0, 1.0) * VOLUME_EXPANDED * scale).round() / scale
+    };
+    let cluster_key = match (sequence, fullscreen) {
+        (true, _) => "pill.sequence-cluster",
+        (false, true) => "pill.video-cluster",
+        _ => "pill.audio-cluster",
+    };
 
     ui.horizontal(|ui| {
         // Transport.
@@ -236,7 +268,7 @@ fn media_controls(
         // spans exactly the rest and nothing overflows the padding, even
         // while the volume slider expands.
         draw_timestamp(ui, f64::from(shown_position), fps);
-        let cluster = trailing_width(ui, "pill.media-cluster");
+        let cluster = trailing_width(ui, cluster_key) + volume_width;
         let slider_width = (ui.available_width() - GAP - GAP - cluster).max(40.0);
 
         ui.add_enabled(has_source && end > 0.0, |ui| {
@@ -245,7 +277,7 @@ fn media_controls(
                 Slider::new(&mut value, 0.0..=(end.max(step) as f32))
                     .width(slider_width)
                     .step(step as f32)
-                    .scale(0.8),
+                    .scale(TIMELINE_SCALE),
             );
             if response.changed {
                 state.scrub = Some(value);
@@ -276,7 +308,7 @@ fn media_controls(
             }
             slider_response = Some(response);
         });
-        store_trailing(ui, "pill.media-cluster", |ui| {
+        store_trailing(ui, cluster_key, volume_width, |ui| {
             draw_timestamp(ui, end, fps);
 
             if let Some(fps) = fps {
@@ -300,7 +332,7 @@ fn media_controls(
             }
             // Volume: mute button and a slider that expands on hover.
             let volume = shared.settings.get().volume;
-            let muted = state.muted || volume <= 0.001;
+            let muted = state.muted || (!state.volume_active && volume <= 0.001);
             let volume_button =
                 ghost_button::show(ui, Icon::Volume, if muted { "Unmute" } else { "Mute" });
             if muted {
@@ -313,27 +345,28 @@ fn media_controls(
                     c,
                 );
             }
-            if volume_button.clicked() {
+            // A short click can outlast the expansion that moved the speaker.
+            let stationary_release = volume_button.released
+                && volume_button.pointer.is_some_and(|p| (p - ui.ctx.input.press_origin).length() < 4.0);
+            if ui.ctx.input.focused && (volume_button.clicked() || stationary_release) {
                 state.muted = !muted;
                 let _ = player::set_muted(shared, state.muted);
                 if !state.muted && volume <= 0.001 {
                     apply_volume(shared, state, 0.5);
                 }
             }
-            let expanded = ui.ctx.animate_bool(
-                Id::new("volume.expand"),
-                state.volume_hover || state.volume_active,
-                Tuning::SMOOTH,
-            );
-            // Always allocated so the measured cluster width stays exact;
-            // at rest it is zero points wide.
-            let width = expanded.clamp(0.0, 1.0) * VOLUME_EXPANDED;
-            let rect = ui.allocate(vec2(width, 28.0));
+            let rect = ui.allocate(vec2(volume_width, 28.0));
             let id = Id::new("volume.slider");
             let response = ui.interact(id, rect, Sense::Drag);
-            let mut value = if muted { 0.0 } else { volume };
+            let mut value = if state.volume_active {
+                state.volume_last
+            } else if state.muted {
+                0.0
+            } else {
+                volume
+            };
             let was = value;
-            let was_active = state.volume_active;
+            let started_at = state.volume_drag.map(|(start, _)| start);
             // The value tracks the pointer's movement from where the drag
             // began, scaled by the fully expanded width. Mapping against the
             // rect itself would make the value slide while the slider is
@@ -358,22 +391,26 @@ fn media_controls(
                 state.volume_active = false;
                 state.volume_drag = None;
             }
-            if width > 0.5 {
+            if volume_width > 0.5 {
                 draw_volume_track(ui, rect, value);
             }
             if value != was {
                 state.muted = value <= 0.001;
-                let _ = player::set_muted(shared, state.muted);
+                if muted != state.muted {
+                    let _ = player::set_muted(shared, state.muted);
+                }
                 apply_volume(shared, state, value);
-            } else if response.released && was_active {
+            } else if response.released && started_at.is_some_and(|start| start != value) {
                 shared.settings.update(|settings| settings.volume = value);
                 shared.bump_settings();
             }
-            // Keep the slider open as the pointer crosses the gap between controls.
-            let over_volume = ui.ctx.input.pointer.is_some_and(|point| {
-                expanded > 0.01 && volume_button.rect.union(rect).contains(point)
-            });
-            let hovered = volume_button.hovered || response.hovered || over_volume;
+            // Once opened, use the final bounds across the gap and both
+            // controls. The moving left edge must never close its own slider.
+            let mut zone = volume_button.rect.union(rect);
+            zone.min.x = rect.max.x - VOLUME_EXPANDED - GAP - volume_button.rect.width();
+            let inside = ui.ctx.input.pointer.is_some_and(|point| zone.contains(point));
+            let hovered = visible && ui.ctx.input.focused && inside
+                && (state.volume_hover || volume_button.hovered || response.hovered);
             if hovered != state.volume_hover {
                 state.volume_hover = hovered;
                 ui.ctx.request_repaint();
@@ -393,7 +430,7 @@ fn media_controls(
             }
         });
     });
-    update_preview_request(shared, state, if sequence { None } else { slider_response });
+    update_preview_request(shared, state, if sequence || !visible { None } else { slider_response });
 }
 
 fn draw_timestamp(ui: &mut Ui, seconds: f64, fps: Option<f64>) {
@@ -420,11 +457,15 @@ fn update_preview_request(shared: &Arc<Shared>, state: &mut PillState, response:
         let time = shared.time.lock().map(|time| *time).unwrap_or_default();
         time.duration
     };
-    if response.hovered && !response.held && duration > 0.0 {
+    if response.hovered && !response.held && duration > 0.0
+        && response.pointer.is_some_and(|p| response.rect.contains(p))
+    {
         state.preview_active = true;
         if let Some(pointer) = response.pointer {
-            let t = ((pointer.x - response.rect.min.x - 18.5)
-                / (response.rect.width() - 37.0).max(1.0))
+            // Match the actual travel of rust-glass's scaled thumb.
+            let thumb = 37.0 * TIMELINE_SCALE;
+            let t = ((pointer.x - response.rect.min.x - 0.5 * thumb)
+                / (response.rect.width() - thumb).max(1.0))
             .clamp(0.0, 1.0);
             let seconds = t * duration as f32;
             let bucket = (seconds as f64 * 4.0).round() / 4.0;
@@ -484,8 +525,13 @@ fn toggle_menu_button(response: &Response, ui: &mut Ui, id: Id) {
     if response.pressed {
         ui.ctx.set(response.id, ui.ctx.popup_open(id));
     }
-    if response.clicked {
-        let was_open: bool = ui.ctx.get(response.id);
+    if response.clicked && ui.ctx.input.focused {
+        let was_open = if response.released {
+            ui.ctx.get(response.id)
+        } else {
+            // Keyboard activation has no corresponding pointer press.
+            ui.ctx.popup_open(id)
+        };
         ui.ctx.set_popup(id, !was_open);
     }
 }
@@ -497,3 +543,6 @@ fn fullscreen_button(ui: &mut Ui, shared: &Arc<Shared>) {
         let _ = player::toggle_fullscreen(shared);
     }
 }
+
+#[cfg(test)]
+mod tests;

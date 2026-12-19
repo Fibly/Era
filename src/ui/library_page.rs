@@ -19,9 +19,6 @@ const LABEL_H: f32 = 48.0;
 const SIDEBAR_W: f32 = 212.0;
 const MARGIN: f32 = 12.0;
 const HEADER_H: f32 = 64.0;
-/// How far a pointer may wander during a press before it counts as a drag
-/// instead of a click on a card.
-const CLICK_SLOP: f32 = strip::CLICK_SLOP;
 /// Uploaded thumbnails unused for this long are dropped from the GPU.
 const IMAGE_KEEP_SECONDS: f64 = 20.0;
 
@@ -1083,10 +1080,7 @@ fn show_card(
         &detail_layout,
         faded,
     );
-    // Travel must be read every frame while held; a press that slid is a
-    // row drag, and its release must not play.
-    let travel = strip::travel(ui, &response);
-    if response.clicked && travel <= CLICK_SLOP {
+    if strip::clicked(ui, &response) {
         actions.push(Action::Play(card.path.clone()));
     }
 }
