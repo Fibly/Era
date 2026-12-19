@@ -124,7 +124,7 @@ impl DefaultPlayer {
             .max(1.0);
         let height = rows * (row_height + gap) - gap;
         let area = ui.allocate(vec2(ui.available_width(), height + 16.0));
-        let fill = super::card_fill(ui.surface.darkness() > 0.5);
+        let fill = super::card_fill(ui.surface);
         ui.painter().fill(area, 10.0, fill);
         // A new search starts at the top. Switching categories preserves each scroll position.
         ui.in_rect(id, area.shrink(8.0), |ui| {

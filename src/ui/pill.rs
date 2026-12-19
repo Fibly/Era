@@ -16,6 +16,7 @@ pub const PAD: f32 = 8.0;
 const GAP: f32 = 10.0;
 const TIMELINE_SCALE: f32 = 0.8;
 const TIMESTAMP_WIDTH: f32 = 44.0;
+const FPS_WIDTH: f32 = 124.0;
 const VOLUME_EXPANDED: f32 = 90.0;
 
 /// The pill's per-frame interaction state, owned by the app.
@@ -314,7 +315,11 @@ fn media_controls(
                 let rate = format!("{fps:.3}");
                 let label = format!("{} fps", rate.trim_end_matches('0').trim_end_matches('.'));
                 let id = crate::ui::sequence_settings_id();
-                let button = Button::new(&label).icon(Icon::Palette).small().selected(ui.ctx.popup_open(id));
+                let button = Button::new(&label)
+                    .icon(Icon::Palette)
+                    .small()
+                    .width(FPS_WIDTH)
+                    .selected(ui.ctx.popup_open(id));
                 let response = ui.add(button);
                 state.sequence_rect = response.rect;
                 if response.hovered && !ui.ctx.popup_open(id) {

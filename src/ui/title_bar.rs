@@ -95,7 +95,8 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
         }
     });
     let zoomed = player::is_zoomed(&shared);
-    window_button(&mut ui, &shared, max_button, "max", "Maximize", glyph, hover_fill, pressed_fill, {
+    let max_label = if zoomed { "Restore down" } else { "Maximize" };
+    window_button(&mut ui, &shared, max_button, "max", max_label, glyph, hover_fill, pressed_fill, {
         move |p, center, color| {
             let size = GLYPH;
             if zoomed {
@@ -129,12 +130,14 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
     let open_rect = Rect::from_min_size(vec2(full.min.x + 8.0, full.min.y), vec2(40.0, HEIGHT));
     let open_id = ui.id.with("open");
     let open = ui.interact(open_id, open_rect, Sense::Click);
+    let open_label = "Open video";
     if let Some(node) = ui.access(open_id, rust_glass::accessibility::Role::Button, open_rect) {
-        node.label("Open");
+        node.label(open_label);
     }
     if open.hovered {
         ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
         ui.painter().fill(open_rect, 0.0, hover_fill);
+        rust_glass::widgets::popup::tooltip(ui.ctx, open_id, open_rect, open_label);
     }
     ui.painter().icon(open_rect.center(), 16.0, Icon::Folder, glyph);
     if open.clicked {
@@ -149,10 +152,11 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
     );
     let library_id = ui.id.with("library");
     let library = ui.interact(library_id, library_rect, Sense::Click);
-    if let Some(node) = ui.access(library_id, rust_glass::accessibility::Role::Button, library_rect) {
-        node.label("Library");
-    }
     let library_open = shared.library_open.load(std::sync::atomic::Ordering::Acquire);
+    let library_label = if library_open { "Close library" } else { "Open library" };
+    if let Some(node) = ui.access(library_id, rust_glass::accessibility::Role::Button, library_rect) {
+        node.label(library_label);
+    }
     if library.hovered || library_open {
         ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
         let fill = if library_open {
@@ -161,6 +165,9 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
             hover_fill
         };
         ui.painter().fill(library_rect, 0.0, fill);
+    }
+    if library.hovered {
+        rust_glass::widgets::popup::tooltip(ui.ctx, library_id, library_rect, library_label);
     }
     ui.painter().icon(library_rect.center(), 15.0, Icon::Grid, glyph);
     let sequence_rect = Rect::from_min_size(library_rect.min + vec2(42.0, 0.0), library_rect.size());

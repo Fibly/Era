@@ -220,14 +220,25 @@ fn sidebar_nav(ui: &mut Ui, selected: &mut usize, items: &[(Icon, &str)]) {
     }
 }
 
-fn card_fill(dark: bool) -> Color {
-    if dark { Color::gray(0.13).alpha(0.88) } else { Color::white(0.86) }
+fn card_fill(surface: Surface) -> Color {
+    if surface.is_glass() {
+        surface.fill_color()
+    } else if surface.darkness() > 0.5 {
+        Color::gray(0.13).alpha(0.88)
+    } else {
+        Color::white(0.86)
+    }
 }
 
 /// A macOS-style group: a bold header above a tight rounded card.
 fn group(ui: &mut Ui, title: &str, f: impl FnOnce(&mut Ui)) {
     let st = TextStyle::new(13.0).weight(Weight::Semibold);
     ui.styled_text(title, st, ui.surface.text_color());
+    // On glass, the popup itself is the surface: no nested card.
+    if ui.surface.is_glass() {
+        f(ui);
+        return;
+    }
     // The card height is remembered from the last frame, like the compact
     // rows do, so the fill can be drawn before the content.
     let id = ui.next_id();
@@ -240,7 +251,7 @@ fn group(ui: &mut Ui, title: &str, f: impl FnOnce(&mut Ui)) {
     let w = ui.available_width();
     let start = ui.cursor + vec2(0.0, ui.spacing);
     let h = prev.map_or(80.0, |h| h.0);
-    let fill = card_fill(ui.surface.darkness() > 0.5);
+    let fill = card_fill(ui.surface);
     ui.painter().fill(Rect::from_min_size(start, vec2(w, h)), 10.0, fill);
     let inner = Rect::from_min_size(
         start + vec2(16.0, 12.0),
