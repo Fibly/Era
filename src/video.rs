@@ -98,6 +98,10 @@ fn run(shared: &Shared) {
             .ok();
         }
         let Some(converter) = converter.as_mut() else { continue };
+        #[cfg(era_stream_uploads)]
+        if let Some(pixels) = shared.video.recycled.lock().ok().and_then(|mut slot| slot.take()) {
+            converter.recycle_buffer(pixels);
+        }
         let rgba = match converter.convert_owned(&frame) {
             Ok(rgba) => rgba,
             Err(error) => {

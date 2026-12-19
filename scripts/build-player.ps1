@@ -37,7 +37,8 @@ try {
     }
     $configPath = Join-Path $target 'external-only.toml'
     [IO.File]::WriteAllText($configPath, $override)
-    cargo --config $configPath build --locked --release
+    # Only the locally patched renderer exposes the frame return slot.
+    cargo --config $configPath rustc --locked --release --bin era -- --cfg era_stream_uploads
     if ($LASTEXITCODE -ne 0) { throw 'Era build failed.' }
     $player = Join-Path $metadata.target_directory 'release/era.exe'
     $bytes = [IO.File]::ReadAllBytes($player)

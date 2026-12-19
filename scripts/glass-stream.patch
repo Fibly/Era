@@ -1,0 +1,320 @@
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -422,13 +422,7 @@
+         let ui_ms = (ui_done - now).as_secs_f32() * 1000.0;
+         self.info.ui_ms = smooth(self.info.ui_ms, ui_ms);
+
+-        for u in self.ctx.uploads.drain(..) {
+-            let id = live.renderer.add_image(u.w, u.h, &u.rgba);
+-            debug_assert_eq!(id, u.id);
+-        }
+-        for id in self.ctx.removed_images.drain(..) {
+-            live.renderer.remove_image(id);
+-        }
++        live.renderer.sync_images(&mut self.ctx);
+         live.renderer.upload_atlas(&mut self.ctx.text);
+
+         use wgpu::CurrentSurfaceTexture as C;
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -240,7 +240,10 @@
+     }
+ }
+
++type ReturnedPixels = std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>;
++
+ pub(crate) struct ImageUpload {
++    pub recycle: Option<ReturnedPixels>,
+     pub id: ImageId,
+     pub w: u32,
+     pub h: u32,
+@@ -1259,7 +1262,14 @@
+     pub fn add_image(&mut self, width: u32, height: u32, rgba: Vec<u8>) -> ImageId {
+         let id = ImageId(self.next_image);
+         self.next_image += 1;
+-        self.uploads.push(ImageUpload { id, w: width, h: height, rgba });
++        self.uploads.push(ImageUpload { id, w: width, h: height, rgba, recycle: None });
++        id
++    }
++
++    /// Upload a frame, then let the producer reuse its pixels.
++    pub fn add_stream_image(&mut self, width: u32, height: u32, rgba: Vec<u8>, recycle: ReturnedPixels) -> ImageId {
++        let id = self.add_image(width, height, rgba);
++        self.uploads.last_mut().unwrap().recycle = Some(recycle);
+         id
+     }
+
+--- a/src/gpu/blur.wgsl
++++ b/src/gpu/blur.wgsl
+@@ -36,3 +36,14 @@
+     let n = fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715)))) - 0.5;
+     return vec4f(c + n / 255.0, 1.0);
+ }
++
++// Exact RGBA8 box filter for video. Match the CPU's half-up rounding,
++// including alpha. A one-pixel edge is repeated on the narrow axis.
++@fragment
++fn image_mip(in: VOut) -> @location(0) vec4f {
++    let a = vec2i(in.pos.xy) * 2;
++    let b = min(a + vec2i(1), vec2i(textureDimensions(src)) - 1);
++    let sum = textureLoad(src, a, 0) + textureLoad(src, vec2i(b.x, a.y), 0)
++            + textureLoad(src, vec2i(a.x, b.y), 0) + textureLoad(src, b, 0);
++    return floor((round(sum * 255.0) + 2.0) * 0.25) / 255.0;
++}
+--- a/src/gpu/mod.rs
++++ b/src/gpu/mod.rs
+@@ -757,6 +757,7 @@
+     glass_pipe: wgpu::RenderPipeline,
+     half_pipe: wgpu::RenderPipeline,
+     blur_pipe: wgpu::RenderPipeline,
++    image_mip_pipe: wgpu::RenderPipeline,
+     present_pipe: wgpu::RenderPipeline,
+     stats_pipe: wgpu::ComputePipeline,
+     shape_layout: wgpu::BindGroupLayout,
+@@ -930,7 +931,7 @@
+                         format,
+                         blend,
+                         // The scene keeps no alpha; the half target needs it.
+-                        write_mask: if format == HALF_FORMAT {
++                        write_mask: if format == HALF_FORMAT || fs == "image_mip" {
+                             wgpu::ColorWrites::ALL
+                         } else {
+                             wgpu::ColorWrites::COLOR
+@@ -976,6 +977,10 @@
+         let blur_pl = pipe_layout(&[Some(&blur_layout)]);
+         let blur_pipe =
+             pipe("blur", &blur_pl, &blur_mod, ("vs", "fs"), TriangleList, SCENE_FORMAT, None, &[]);
++        let image_mip_pipe = pipe(
++            "image mip", &blur_pl, &blur_mod, ("vs", "image_mip"),
++            TriangleList, wgpu::TextureFormat::Rgba8Unorm, None, &[],
++        );
+         let present_pipe =
+             pipe("present", &blur_pl, &blur_mod, ("vs", "present"), TriangleList, output, None, &[]);
+         let stats_pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+@@ -1063,6 +1068,7 @@
+             glass_pipe,
+             half_pipe,
+             blur_pipe,
++            image_mip_pipe,
+             present_pipe,
+             stats_pipe,
+             shape_layout,
+@@ -1151,10 +1157,38 @@
+         device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries })
+     }
+
++    pub(crate) fn sync_images(&mut self, ctx: &mut crate::context::Context) {
++        for upload in ctx.uploads.drain(..) {
++            // Video normally retires exactly one image for each new frame.
++            // Only recycle an image the app has explicitly released. Keep
++            // fresh IDs so damage tracking still sees the picture change.
++            let reuse = ctx.removed_images.last().copied().filter(|id| {
++                id.0 != 0 && self.images.get(&id.0).is_some_and(|(texture, _)| {
++                    texture.width() == upload.w && texture.height() == upload.h
++                })
++            });
++            let id = self.upload_image(upload.w, upload.h, &upload.rgba, reuse);
++            debug_assert_eq!(id, upload.id);
++            // write_texture has copied the source by the time it returns.
++            // Keep at most one video-sized buffer, never an oversized EXR.
++            if let Some(recycle) = upload.recycle
++                && upload.rgba.capacity() <= 1920 * 1080 * 4
++                && let Ok(mut slot) = recycle.lock()
++            {
++                *slot = Some(upload.rgba);
++            }
++        }
++        for id in ctx.removed_images.drain(..) {
++            self.remove_image(id);
++        }
++    }
++
+     /// Upload an RGBA8 image (not premultiplied).
+     pub fn add_image(&mut self, w: u32, h: u32, rgba: &[u8]) -> ImageId {
+-        assert_eq!(rgba.len(), (w * h * 4) as usize, "image data does not match its size");
+-        let levels = 32 - w.max(h).max(1).leading_zeros();
++        self.upload_image(w, h, rgba, None)
++    }
++
++    fn create_image(&self, w: u32, h: u32, levels: u32) -> (wgpu::Texture, wgpu::BindGroup) {
+         let t = self.device.create_texture(&wgpu::TextureDescriptor {
+             label: Some("image"),
+             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+@@ -1162,19 +1196,11 @@
+             sample_count: 1,
+             dimension: wgpu::TextureDimension::D2,
+             format: wgpu::TextureFormat::Rgba8Unorm,
+-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
++            usage: wgpu::TextureUsages::TEXTURE_BINDING
++                | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT
++                | if cfg!(test) { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
+             view_formats: &[],
+         });
+-        self.write_texture(&t, 0, 0, 0, w, h, 4, rgba);
+-        // Smaller versions, so scaled down images stay smooth.
+-        let (mut lw, mut lh) = (w, h);
+-        let mut level: Vec<u8> = Vec::new();
+-        for m in 1..levels {
+-            let src: &[u8] = if m == 1 { rgba } else { &level };
+-            let (nw, nh, next) = halve(src, lw, lh);
+-            self.write_texture(&t, m, 0, 0, nw, nh, 4, &next);
+-            (lw, lh, level) = (nw, nh, next);
+-        }
+         let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+             label: Some("image"),
+             layout: &self.image_layout,
+@@ -1183,10 +1209,68 @@
+                 resource: wgpu::BindingResource::TextureView(&t.create_view(&Default::default())),
+             }],
+         });
++        (t, group)
++    }
++
++    fn upload_image(&mut self, w: u32, h: u32, rgba: &[u8], reuse: Option<ImageId>) -> ImageId {
++        assert_eq!(rgba.len(), (w * h * 4) as usize, "image data does not match its size");
++        let levels = 32 - w.max(h).max(1).leading_zeros();
++        let (t, group) = reuse.and_then(|id| self.images.remove(&id.0))
++            .unwrap_or_else(|| self.create_image(w, h, levels));
++        self.write_texture(&t, 0, 0, 0, w, h, 4, rgba);
++        if rgba.len() >= 512 * 256 * 4 {
++            self.generate_mips(&t, levels);
++        } else {
++            // Smaller versions, so scaled down images stay smooth.
++            let (mut lw, mut lh) = (w, h);
++            let mut level: Vec<u8> = Vec::new();
++            for m in 1..levels {
++                let src: &[u8] = if m == 1 { rgba } else { &level };
++                let (nw, nh, next) = halve(src, lw, lh);
++                self.write_texture(&t, m, 0, 0, nw, nh, 4, &next);
++                (lw, lh, level) = (nw, nh, next);
++            }
++        }
+         let id = self.next_image;
+         self.next_image += 1;
+         self.images.insert(id, (t, group));
+         ImageId(id)
++    }
++
++    /// Each pass reads only the previous level. Upload the original once
++    /// and submit all smaller levels together before drawing the image.
++    fn generate_mips(&self, texture: &wgpu::Texture, levels: u32) {
++        let view = |level| texture.create_view(&wgpu::TextureViewDescriptor {
++            base_mip_level: level,
++            mip_level_count: Some(1),
++            ..Default::default()
++        });
++        let mut encoder = self.device.create_command_encoder(&Default::default());
++        let mut previous = view(0);
++        for level in 1..levels {
++            let target = view(level);
++            let source = self.blur_group(&previous);
++            {
++                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
++                    label: Some("image mip"),
++                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
++                        view: &target,
++                        depth_slice: None,
++                        resolve_target: None,
++                        ops: wgpu::Operations {
++                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
++                            store: wgpu::StoreOp::Store,
++                        },
++                    })],
++                    ..Default::default()
++                });
++                pass.set_pipeline(&self.image_mip_pipe);
++                pass.set_bind_group(0, &source, &[]);
++                pass.draw(0..3, 0..1);
++            }
++            previous = target;
++        }
++        self.queue.submit([encoder.finish()]);
+     }
+
+     pub fn remove_image(&mut self, id: ImageId) {
+@@ -2349,3 +2433,67 @@
+         assert!(matches!(p.passes[2].items[..], [Item::Glass(1)]));
+     }
+ }
++
++#[cfg(test)]
++impl Renderer {
++    fn read_mip(&self, texture: &wgpu::Texture, mip_level: u32, w: u32, h: u32) -> Vec<u8> {
++        let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
++        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
++            label: Some("pixels"),
++            size: (row * h) as u64,
++            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
++            mapped_at_creation: false,
++        });
++        let mut enc = self.device.create_command_encoder(&Default::default());
++        enc.copy_texture_to_buffer(
++            wgpu::TexelCopyTextureInfo { mip_level, ..texture.as_image_copy() },
++            wgpu::TexelCopyBufferInfo {
++                buffer: &buf,
++                layout: wgpu::TexelCopyBufferLayout {
++                    offset: 0,
++                    bytes_per_row: Some(row),
++                    rows_per_image: Some(h),
++                },
++            },
++            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
++        );
++        self.queue.submit([enc.finish()]);
++        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
++        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
++        let mut out = Vec::with_capacity((w * h * 4) as usize);
++        if let Ok(view) = buf.slice(..).get_mapped_range() {
++            for y in 0..h {
++                let a = (y * row) as usize;
++                out.extend_from_slice(&view[a..a + (w * 4) as usize]);
++            }
++        }
++        out
++    }
++}
++
++#[cfg(test)]
++#[test]
++#[ignore = "requires a graphics adapter"]
++fn stream_mips_match_reference() {
++    let gpu = Gpu::new(Gpu::instance(), None, true).unwrap();
++    let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
++    for (w, h) in [(512, 256), (633, 391), (1024, 129), (1920, 1080), (3840, 2160)] {
++        let mut old = None;
++        for seed in [17u32, 79] {
++            let mut expected: Vec<u8> = (0..w * h * 4u32)
++                .map(|i| i.wrapping_mul(1312319).rotate_right(14).wrapping_add(seed) as u8)
++                .collect();
++            let id = renderer.upload_image(w, h, &expected, old);
++            let (texture, _) = &renderer.images[&id.0];
++            let (mut width, mut height) = (w, h);
++            for mip in 0..texture.mip_level_count() {
++                let actual = renderer.read_mip(texture, mip, width, height);
++                assert_eq!(actual.len(), expected.len());
++                assert!(actual == expected, "pixel mismatch at {width}x{height} mip {mip}");
++                (width, height, expected) = halve(&expected, width, height);
++            }
++            old = Some(id);
++        }
++        renderer.remove_image(old.unwrap());
++    }
++}
+--- a/src/headless.rs
++++ b/src/headless.rs
+@@ -80,13 +80,9 @@
+         let t0 = std::time::Instant::now();
+         run_ui(&mut self.ctx, app, &self.info, size, self.ppp, self.time, events);
+         self.info.ui_ms = t0.elapsed().as_secs_f32() * 1000.0;
+-        for u in self.ctx.uploads.drain(..) {
+-            self.renderer.add_image(u.w, u.h, &u.rgba);
+-        }
++        self.renderer.sync_images(&mut self.ctx);
+         self.renderer.upload_atlas(&mut self.ctx.text);
+-        for id in self.ctx.removed_images.drain(..) {
+-            self.renderer.remove_image(id);
+-        }
++
+         let view = &self.view;
+         let t1 = std::time::Instant::now();
+         self.renderer.render(&self.ctx.paint.data, view, self.size.0, self.size.1);

@@ -20,6 +20,11 @@ impl VideoLayer {
         match inbox.take() {
             None => false,
             Some(VideoUpdate::Show(frame)) => {
+                #[cfg(era_stream_uploads)]
+                let id = ctx.add_stream_image(
+                    frame.width, frame.height, frame.rgba, inbox.recycled.clone(),
+                );
+                #[cfg(not(era_stream_uploads))]
                 let id = ctx.add_image(frame.width, frame.height, frame.rgba);
                 if let Some(old) = self.image.take() {
                     ctx.remove_image(old);

@@ -46,6 +46,9 @@ pub enum VideoUpdate {
 #[derive(Default)]
 pub struct VideoInbox {
     slot: Mutex<Option<VideoUpdate>>,
+    /// One completed upload can supply storage for the next conversion.
+    #[cfg(era_stream_uploads)]
+    pub recycled: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 impl VideoInbox {
