@@ -12,6 +12,7 @@ pub struct Zoom {
     steps: f32,
     // Translation as a fraction of the viewport, so resizing keeps the same focus.
     offset: Vec2,
+    drag_from: Option<Vec2>,
     feedback: Option<(f64, String)>,
 }
 
@@ -29,10 +30,47 @@ impl Zoom {
         (self.steps / 4.0).exp2()
     }
 
-    pub fn update(&mut self, ctx: &mut Context, area: Rect, controls: Rect) {
+    pub fn cancel_pan(&mut self) {
+        self.drag_from = None;
+    }
+
+    #[cfg(test)]
+    pub fn offset(&self) -> Vec2 {
+        self.offset
+    }
+
+    fn pan(&mut self, ctx: &mut Context, area: Rect, fit: Rect, controls: Rect) {
+        let input = &ctx.input;
+        if self.steps <= 0.0 || !input.focused {
+            self.cancel_pan();
+            return;
+        }
+        // A cropped axis fills the viewport. A smaller axis stays centered.
+        let picture = Rect::from_center_size(area.center(), fit.size() * self.scale());
+        let draggable = |p| area.contains(p) && picture.contains(p) && !controls.contains(p);
+        if input.pressed {
+            self.drag_from = draggable(input.press_origin).then_some(input.press_origin);
+        }
+        // Use the actual press point so a move batched with the press doesn't
+        // jump the picture. Apply the final movement even on a release frame.
+        if let (Some(last), Some(pointer)) = (self.drag_from, input.pointer) {
+            let delta = pointer - last;
+            self.offset += vec2(delta.x / area.width(), delta.y / area.height());
+            self.drag_from = Some(pointer);
+        }
+        if !input.down || input.pointer.is_none() {
+            self.cancel_pan();
+        }
+        if self.drag_from.is_some() || (!input.down && input.pointer.is_some_and(draggable)) {
+            ctx.cursor = rust_glass::context::Cursor::Grab;
+        }
+    }
+
+    pub fn update(&mut self, ctx: &mut Context, area: Rect, fit: Rect, controls: Rect) {
         if !area.is_positive() {
             return;
         }
+        self.pan(ctx, area, fit, controls);
         let input = &mut ctx.input;
         // Windows can deliver a wheel event before the first cursor move.
         let pointer = input.pointer.unwrap_or_else(|| area.center());
@@ -53,6 +91,7 @@ impl Zoom {
         } else {
             return;
         };
+        self.cancel_pan();
         self.set_steps(steps, anchor, area);
         let text = if self.steps == 0.0 {
             "Fit".to_owned()

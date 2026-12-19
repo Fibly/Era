@@ -152,10 +152,8 @@ impl EraApp {
         }
     }
 
-    /// The picture, the audio visualizer and the empty-state hint. Returns
-    /// the video area and the letterboxed fit rect.
-    fn draw_backdrop(&mut self, ctx: &mut Context, video_area: Rect) -> Rect {
-        let fit;
+    /// The picture, the audio visualizer and the empty-state hint.
+    fn draw_backdrop(&mut self, ctx: &mut Context, video_area: Rect, fit: Rect) {
         {
             let empty = self.kind != MediaKind::Audio
                 && self.title.is_empty()
@@ -169,23 +167,13 @@ impl EraApp {
             };
             let mut painter = ctx.background();
             painter.fill(video_area.expand(64.0), 0.0, backdrop);
-            fit = if self.kind == MediaKind::Audio {
-                Rect::NOTHING
-            } else {
-                self.video.draw(&mut painter, video_area)
-            };
+            self.video.draw(&mut painter, video_area, fit);
         };
         if self.kind == MediaKind::Audio {
             visualizer::draw(ctx, video_area, &self.levels);
-            return fit;
-        }
-        if self.video.has_picture() {
-            return fit;
-        }
-        if self.title.is_empty() && !self.settings_open {
+        } else if !self.video.has_picture() && self.title.is_empty() && !self.settings_open {
             empty_state::draw(ctx, video_area, &self.shared);
         }
-        fit
     }
 }
 
@@ -306,6 +294,7 @@ impl App for EraApp {
         // The library page replaces the player surface entirely: no media
         // shortcuts, no controls, no seek previews while browsing.
         if browsing {
+            self.video.zoom.cancel_pan();
             self.refresh_library(ctx);
             let screen = ctx.screen;
             let fullscreen_layout = crate::window_frame::fullscreen_layout();
@@ -355,11 +344,14 @@ impl App for EraApp {
             || ctx.popup_open(crate::ui::sequence_settings_id())
             || ctx.popup_open(crate::ui::quick_settings_id())
             || ctx.popup_open(crate::ui::quick_language_id());
-        if self.video.has_picture() && !menu_open && !self.pill.timeline_active() {
+        let fit = self.video.fit(video_area);
+        if fit.is_positive() && !menu_open && !self.pill.timeline_active() {
             let controls = pill::rect_for(screen);
-            self.video.zoom.update(ctx, video_area, controls);
+            self.video.zoom.update(ctx, video_area, fit, controls);
+        } else {
+            self.video.zoom.cancel_pan();
         }
-        let fit = self.draw_backdrop(ctx, video_area);
+        self.draw_backdrop(ctx, video_area, fit);
         self.subtitle_ui.draw(
             ctx,
             &self.cue,

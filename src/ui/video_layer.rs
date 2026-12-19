@@ -58,25 +58,27 @@ impl VideoLayer {
         self.image.is_some()
     }
 
-    /// Keep subtitles aligned to the fitted frame even when the picture is cropped.
-    pub fn draw(&mut self, painter: &mut Painter, area: Rect) -> Rect {
-        let Some(image) = self.image else {
+    /// The fitted frame also anchors subtitles while the picture is cropped.
+    pub fn fit(&self, area: Rect) -> Rect {
+        if self.image.is_none() {
             return Rect::NOTHING;
-        };
+        }
         let texture_ratio = self.size.x / self.size.y.max(1.0);
         let area_ratio = area.width() / area.height().max(1.0);
-        let fit = if texture_ratio > area_ratio {
+        if texture_ratio > area_ratio {
             let h = area.width() / texture_ratio;
             Rect::from_center_size(area.center(), vec2(area.width(), h))
         } else {
             let w = area.height() * texture_ratio;
             Rect::from_center_size(area.center(), vec2(w, area.height()))
-        };
-        if fit.is_positive() {
+        }
+    }
+
+    pub fn draw(&mut self, painter: &mut Painter, area: Rect, fit: Rect) {
+        if let Some(image) = self.image && fit.is_positive() {
             let (destination, uv) = self.zoom.crop(fit, area);
             painter.image(destination, 0.0, image, uv, Color::WHITE);
         }
-        fit
     }
 }
 

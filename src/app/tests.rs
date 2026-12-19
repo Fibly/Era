@@ -32,15 +32,37 @@ fn picture_zoom_respects_controls_and_file_changes() {
         }
         assert_eq!(app.video.zoom.scale(), 2.0);
 
+        let start = center + vec2(15.0, 0.0);
+        head.step(&mut app, dt, &[Event::PointerMoved(start), Event::PointerDown]);
+        assert_eq!(app.video.zoom.offset(), Vec2::ZERO);
+        head.step(&mut app, dt, &[Event::PointerMoved(start + vec2(60.0, -20.0))]);
+        let offset = app.video.zoom.offset();
+        assert!((offset.x * width as f32 - 60.0).abs() < 0.01);
+        assert!(offset.y < 0.0);
+        head.step(&mut app, dt, &[Event::PointerMoved(start + vec2(3000.0, 0.0))]);
+        assert_eq!(app.video.zoom.offset().x, 0.5);
+        head.step(&mut app, dt, &[Event::PointerMoved(start + vec2(2990.0, 0.0)), Event::PointerUp]);
+        let released = app.video.zoom.offset();
+        assert!(released.x < 0.5);
+        head.step(&mut app, dt, &[Event::PointerMoved(center)]);
+        assert_eq!(app.video.zoom.offset(), released);
+        head.step(&mut app, dt, &[Event::PointerDown, Event::Focus(false)]);
+        head.step(&mut app, dt, &[Event::Focus(true), Event::PointerMoved(start)]);
+        assert_eq!(app.video.zoom.offset(), released);
+
         let controls = pill::rect_for(rect(0.0, 0.0, width as f32, height as f32));
         head.step(&mut app, dt, &[Event::PointerMoved(controls.center()), wheel.clone()]);
         assert_eq!(app.video.zoom.scale(), 2.0);
+        head.step(&mut app, dt, &[Event::PointerDown]);
+        head.step(&mut app, dt, &[Event::PointerMoved(center), Event::PointerUp]);
+        assert_eq!(app.video.zoom.offset(), released);
         app.settings_open = true;
         head.step(&mut app, dt, &[Event::PointerMoved(center), wheel, Event::Key(Key::Char('0'))]);
         assert_eq!(app.video.zoom.scale(), 2.0);
         app.settings_open = false;
         head.step(&mut app, dt, &[Event::Key(Key::Char('0'))]);
         assert_eq!(app.video.zoom.scale(), 1.0);
+        assert_eq!(app.video.zoom.offset(), Vec2::ZERO);
         head.step(&mut app, dt, &[Event::Key(Key::Char('-'))]);
         assert!(app.video.zoom.scale() < 1.0);
         shared.sequence.stop();
