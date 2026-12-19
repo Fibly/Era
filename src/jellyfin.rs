@@ -834,14 +834,6 @@ impl JfItem {
     pub fn is_episode(&self) -> bool {
         self.kind.eq_ignore_ascii_case("Episode")
     }
-
-    pub fn episode_label(&self) -> String {
-        match (self.parent_index_number, self.index_number) {
-            (Some(season), Some(number)) => format!("S{season:02}E{number:02}"),
-            (None, Some(number)) => format!("Episode {number}"),
-            _ => String::new(),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1879,7 +1871,6 @@ mod tests {
         let mapped = map_item(&item);
         assert_eq!(mapped.runtime_seconds, 300.0);
         assert_eq!(mapped.user_data.position_seconds, 60.0);
-        assert_eq!(mapped.episode_label(), "S02E01");
         assert!(mapped.is_episode());
     }
 }

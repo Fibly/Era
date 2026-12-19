@@ -5,6 +5,7 @@
 
 use crate::media_library::{EntryKind, EntryView, ItemCard, LibraryView, SeriesView};
 use crate::state::Shared;
+use crate::ui::split_button::{Glyph, SplitButton};
 use crate::ui::{artwork, dropdown, ellipsize, sheet, strip};
 use rust_glass::accessibility::Role;
 use rust_glass::prelude::*;
@@ -321,8 +322,10 @@ fn sidebar_tree(
                 };
                 let expanded = !state.collapsed.contains(&series.id);
                 ui.space(2.0);
+                // The same icon-tile row the sources use, so both sections
+                // of the tree read alike.
                 let (navigated, toggled, menu_at) =
-                    nav_row(ui, 0.0, &series.name, selected, Some(expanded));
+                    source_row(ui, Icon::Folder, &series.name, selected, Some(expanded));
                 if let Some(pos) = menu_at {
                     ui.ctx.set(
                         menu_id.with("state"),
@@ -455,7 +458,8 @@ struct SourceMenuState {
 }
 
 /// The right-click menu of a sidebar source row: editing, refreshing or
-/// removing the saved server or stream.
+/// removing the saved server or stream. The rows match the series menu's
+/// tree styling.
 fn source_menu(
     ui: &mut Ui,
     shared: &Arc<Shared>,
@@ -470,34 +474,26 @@ fn source_menu(
         .is_some_and(|source| source.is_jellyfin());
     let anchor = Rect::from_min_size(menu.pos, vec2(1.0, 1.0));
     popup(ui.ctx, menu_id, anchor, 210.0, |ui| {
-        if ui
-            .add(Button::new("Edit source").plain().width(ui.available_width()))
-            .clicked()
-        {
+        if nav_row(ui, 0.0, "Edit source", false, None).0 {
             actions.push(Action::EditSource(menu.source.clone()));
             ui.ctx.set_popup(menu_id, false);
         }
         if is_jellyfin
-            && ui
-                .add(Button::new("Refresh").plain().width(ui.available_width()))
-                .clicked()
+            && nav_row(ui, 0.0, "Refresh", false, None).0
         {
             actions.push(Action::RefreshSource(menu.source.clone()));
             ui.ctx.set_popup(menu_id, false);
         }
-        if ui
-            .add(Button::new("Remove source").plain().width(ui.available_width()))
-            .clicked()
-        {
+        if nav_row(ui, 0.0, "Remove source", false, None).0 {
             actions.push(Action::RemoveSource(menu.source.clone()));
             ui.ctx.set_popup(menu_id, false);
         }
     });
 }
 
-/// A sidebar source row with an icon tile, like the fixed destinations, plus
-/// an optional disclosure chevron for a Jellyfin server's libraries and a
-/// right-click hook for its context menu.
+/// A sidebar row with an icon tile, like the fixed destinations, plus an
+/// optional disclosure chevron: used for the sources and for the local
+/// series, whose seasons nest beneath them like a server's libraries.
 #[allow(clippy::type_complexity)]
 fn source_row(
     ui: &mut Ui,
@@ -987,6 +983,14 @@ fn content_view(
                         });
                         ui.ctx.request_relayout();
                     }
+                    crate::ui::jellyfin_page::Action::OpenMovie { source, library, movie } => {
+                        state.nav = Nav::Jellyfin(crate::ui::jellyfin_page::View::Movie {
+                            source,
+                            library,
+                            movie,
+                        });
+                        ui.ctx.request_relayout();
+                    }
                     crate::ui::jellyfin_page::Action::Play { source, item_id, title } => {
                         actions.push(Action::PlayJellyfin { source, item_id, title });
                     }
@@ -1033,8 +1037,8 @@ fn custom_source_view(
         let y = header.min.y + (HEADER_H - title_layout.size.y) * 0.5;
         ui.painter().text(vec2(header.min.x, y), &title_layout, text_color);
         let controls = Rect::from_min_size(
-            vec2(header.max.x - 260.0, y + (title_layout.size.y - 32.0) * 0.5),
-            vec2(260.0, 32.0),
+            vec2(header.max.x - 240.0, y + (title_layout.size.y - 38.0) * 0.5),
+            vec2(240.0, 38.0),
         );
         ui.in_rect("custom.header.actions", controls, |ui| {
             ui.horizontal_right(|ui| {
@@ -1045,12 +1049,16 @@ fn custom_source_view(
                     });
                 }
                 ui.space(6.0);
-                if ui.add(Button::new("Edit").small()).clicked() {
-                    actions.push(Action::EditSource(source.id.clone()));
-                }
-                ui.space(6.0);
-                if ui.add(Button::new("Remove").small()).clicked() {
-                    actions.push(Action::RemoveSource(source.id.clone()));
+                // The + button: one control that parts into the stream's
+                // actions.
+                let drops = [
+                    (Glyph::Icon(Icon::Pencil), Color::ORANGE),
+                    (Glyph::Icon(Icon::Trash), Color::RED),
+                ];
+                match SplitButton::new(Icon::Plus, &drops).show(ui) {
+                    Some(0) => actions.push(Action::EditSource(source.id.clone())),
+                    Some(1) => actions.push(Action::RemoveSource(source.id.clone())),
+                    _ => {}
                 }
             });
         });
@@ -1163,12 +1171,9 @@ fn jellyfin_sections(
             continue;
         }
         ui.space(14.0);
-        let title = if snapshot.server_name.trim().is_empty() {
-            source.name.clone()
-        } else {
-            snapshot.server_name.clone()
-        };
-        ui.strong(&title);
+        // The section carries the source's own name, the same label the
+        // sidebar shows, so renaming a source follows it everywhere.
+        ui.strong(&source.name);
         ui.space(8.0);
         if !snapshot.resume.is_empty() {
             let card_w = fit_card_width(ui.available_width());
@@ -1206,14 +1211,15 @@ fn jellyfin_sections(
         }
         if include_libraries && !snapshot.libraries.is_empty() {
             ui.space(4.0);
-            for chunk in snapshot.libraries.chunks(per_row(ui, 260.0)) {
+            let card_w = crate::ui::jellyfin_page::library_card_width(ui.available_width());
+            for chunk in snapshot.libraries.chunks(per_row(ui, card_w)) {
                 ui.horizontal(|ui| {
                     for library in chunk {
                         if crate::ui::jellyfin_page::library_card(
                             ui,
                             &mut state.jellyfin,
                             library,
-                            260.0,
+                            card_w,
                         ) {
                             state.nav = Nav::Jellyfin(crate::ui::jellyfin_page::View::Library {
                                 source: source.id.clone(),

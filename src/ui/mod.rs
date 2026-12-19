@@ -23,6 +23,7 @@ pub mod settings_window;
 pub mod sheet;
 pub mod skip_indicator;
 pub mod source_sheet;
+pub mod split_button;
 pub mod strip;
 pub mod subtitles;
 pub mod title_bar;
