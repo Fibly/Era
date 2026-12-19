@@ -521,6 +521,36 @@ impl LibraryStore {
         self.save();
     }
 
+    /// Reorders a series' seasons and movies to match `order` (entry ids).
+    /// Ids not listed keep their relative order after the listed ones.
+    pub fn reorder_entries(&self, series_id: &str, order: &[String]) {
+        let changed = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let Some(series) = state.series.iter_mut().find(|series| series.id == series_id) else {
+                return;
+            };
+            let old: Vec<String> = series.entries.iter().map(|entry| entry.id.clone()).collect();
+            let mut remaining = std::mem::take(&mut series.entries);
+            let mut reordered = Vec::with_capacity(remaining.len());
+            for id in order {
+                if let Some(position) = remaining.iter().position(|entry| &entry.id == id) {
+                    reordered.push(remaining.remove(position));
+                }
+            }
+            reordered.append(&mut remaining);
+            let new: Vec<String> = reordered.iter().map(|entry| entry.id.clone()).collect();
+            let changed = old != new;
+            series.entries = reordered;
+            changed
+        };
+        if changed {
+            self.bump();
+            self.save();
+        }
+    }
+
     pub fn remove_entry(&self, series_id: &str, entry_id: &str) {
         let thumbs = {
             let Ok(mut state) = self.state.lock() else {
@@ -1320,6 +1350,37 @@ mod tests {
         store.remove_entry(&series_id, &entry_id);
         assert!(store.view().series[0].entries.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entries_can_be_reordered() {
+        let store = LibraryStore::load(None);
+        let root = temp_dir("reorder");
+        let first = root.join("Season 1");
+        let second = root.join("Season 2");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        touch(&first, "Ep 1.mkv");
+        touch(&second, "Ep 1.mkv");
+        store
+            .add_folder(&SeriesTarget::New("Show".into()), EntryKind::Season, first.to_str().unwrap())
+            .unwrap();
+        let series_id = store.view().series[0].id.clone();
+        store
+            .add_folder(
+                &SeriesTarget::Existing(series_id.clone()),
+                EntryKind::Season,
+                second.to_str().unwrap(),
+            )
+            .unwrap();
+        let before: Vec<String> =
+            store.view().series[0].entries.iter().map(|entry| entry.id.clone()).collect();
+        let reversed: Vec<String> = before.iter().rev().cloned().collect();
+        store.reorder_entries(&series_id, &reversed);
+        let after: Vec<String> =
+            store.view().series[0].entries.iter().map(|entry| entry.id.clone()).collect();
+        assert_eq!(after, reversed);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

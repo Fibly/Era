@@ -571,6 +571,9 @@ impl EraApp {
                     self.shared.library.remove_entry(&series, &entry);
                     self.shared.notify("Folder removed", None);
                 }
+                library_page::Action::ReorderEntries { series, order } => {
+                    self.shared.library.reorder_entries(&series, &order);
+                }
             }
         }
     }

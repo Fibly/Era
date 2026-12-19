@@ -67,6 +67,8 @@ pub enum Action {
     CancelRename,
     RemoveSeries(String),
     RemoveEntry { series: String, entry: String },
+    /// Drag-reordered seasons and movies of a series, by entry id.
+    ReorderEntries { series: String, order: Vec<String> },
     /// The placeholder at the bottom of the sidebar; future backends like
     /// Jellyfin servers will live here.
     AddSource,
@@ -290,15 +292,7 @@ fn sidebar_tree(ui: &mut Ui, rect: Rect, view: &LibraryView, state: &mut Library
                     state.nav = Nav::Series(series.id.clone());
                 }
                 if expanded {
-                    for entry in &series.entries {
-                        let season = Nav::Season {
-                            series: series.id.clone(),
-                            entry: entry.id.clone(),
-                        };
-                        if nav_row(ui, 30.0, &entry.name, state.nav == season, None).0 {
-                            state.nav = season;
-                        }
-                    }
+                    season_rows(ui, series, state, actions);
                 }
             }
             ui.space(12.0);
@@ -434,6 +428,10 @@ fn nav_tile(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> bool {
     r.clicked
 }
 
+const ROW_H: f32 = 26.0;
+/// Sidebar indent of a season row under its series.
+const SEASON_INDENT: f32 = 30.0;
+
 /// A row of the tree; `indent` nests seasons under their series. A series
 /// row carries a disclosure chevron that folds its seasons away. Returns
 /// whether the row was clicked, the chevron was toggled, and where a
@@ -446,7 +444,7 @@ fn nav_row(
     selected: bool,
     expanded: Option<bool>,
 ) -> (bool, bool, Option<Vec2>) {
-    let r = ui.allocate_response(vec2(ui.available_width(), 26.0), Sense::Press);
+    let r = ui.allocate_response(vec2(ui.available_width(), ROW_H), Sense::Press);
     ui.ctx.focusable(r.id);
     if let Some(node) = ui.access(r.id, Role::Tab, r.rect) {
         node.label(label).selected(selected);
@@ -454,37 +452,220 @@ fn nav_row(
     if r.hovered && !selected {
         ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
     }
-    let hover = ui.ctx.animate_bool(r.id.with("h"), r.hovered && !selected, Tuning::SNAP);
-    let fill =
-        if selected { ui.ctx.theme.accent } else { ui.surface.fill_color().fade(hover * 0.6) };
-    let text_color = if selected { Color::WHITE } else { ui.surface.text_color().fade(0.85) };
-    let st = TextStyle::new(12.5).weight(if selected { Weight::Semibold } else { Weight::Medium });
-    // Long titles must never leak out of the sidebar.
-    let max_text = ui.available_width() - 24.0 - indent - if expanded.is_some() { 18.0 } else { 0.0 };
-    let label = ellipsize(ui.ctx, label, &st, max_text.max(24.0));
-    let layout = ui.layout_text(&label, &st);
-    let text_x = r.rect.min.x + 12.0 + indent + if expanded.is_some() { 18.0 } else { 0.0 };
     let chevron = expanded.map(|_| {
         Rect::from_center_size(
             vec2(r.rect.min.x + 10.0 + indent, r.rect.center().y),
-            vec2(18.0, 26.0),
+            vec2(18.0, ROW_H),
         )
     });
     let chev = chevron.map(|hit| ui.interact(r.id.with("disclose"), hit, Sense::Click));
     if chev.as_ref().map(|chev| chev.hovered).unwrap_or(false) {
         ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
     }
-    let mut p = ui.painter();
-    p.fill(r.rect, 6.0, fill);
-    if let Some(chev) = &chev {
-        let glyph = if expanded.unwrap_or(false) { Icon::ChevronDown } else { Icon::ChevronRight };
-        p.icon(chev.rect.center(), 12.0, glyph, text_color);
-    }
-    p.text(vec2(text_x, r.rect.center().y - layout.size.y * 0.5), &layout, text_color);
+    paint_nav_row(ui, r.id, r.rect, indent, label, selected, r.hovered, expanded);
     ui.focus_ring(r.id, r.rect, 6.0);
     let toggled = chev.map(|chev| chev.clicked).unwrap_or(false);
     let menu_at = r.secondary_clicked.then_some(r.pointer).flatten();
     (r.clicked, toggled, menu_at)
+}
+
+/// Paints the fill, label and optional disclosure chevron of a tree row.
+#[allow(clippy::too_many_arguments)]
+fn paint_nav_row(
+    ui: &mut Ui,
+    id: Id,
+    rect: Rect,
+    indent: f32,
+    label: &str,
+    selected: bool,
+    hovered: bool,
+    expanded: Option<bool>,
+) {
+    let hover = ui.ctx.animate_bool(id.with("h"), hovered && !selected, Tuning::SNAP);
+    let fill =
+        if selected { ui.ctx.theme.accent } else { ui.surface.fill_color().fade(hover * 0.6) };
+    let text_color = if selected { Color::WHITE } else { ui.surface.text_color().fade(0.85) };
+    let st = TextStyle::new(12.5).weight(if selected { Weight::Semibold } else { Weight::Medium });
+    // Long titles must never leak out of the sidebar.
+    let max_text = rect.width() - 24.0 - indent - if expanded.is_some() { 18.0 } else { 0.0 };
+    let label = ellipsize(ui.ctx, label, &st, max_text.max(24.0));
+    let layout = ui.layout_text(&label, &st);
+    let text_x = rect.min.x + 12.0 + indent + if expanded.is_some() { 18.0 } else { 0.0 };
+    let mut p = ui.painter();
+    p.fill(rect, 6.0, fill);
+    if let Some(expanded) = expanded {
+        let chevron = Rect::from_center_size(
+            vec2(rect.min.x + 10.0 + indent, rect.center().y),
+            vec2(18.0, ROW_H),
+        );
+        let glyph = if expanded { Icon::ChevronDown } else { Icon::ChevronRight };
+        p.icon(chevron.center(), 12.0, glyph, text_color);
+    }
+    p.text(vec2(text_x, rect.center().y - layout.size.y * 0.5), &layout, text_color);
+}
+
+/// Which series' seasons are being dragged and from where.
+#[derive(Clone)]
+struct SeasonDrag {
+    list: Id,
+    from: usize,
+}
+
+/// Where a reordered season list makes room for the dragged row.
+#[derive(Clone, Copy, Default)]
+struct SeasonReorderState {
+    active: bool,
+    slot: usize,
+    height: f32,
+}
+
+fn season_selected(nav: &Nav, series_id: &str, entry_id: &str) -> bool {
+    matches!(nav, Nav::Season { series, entry } if series == series_id && entry == entry_id)
+}
+
+/// The season rows of one expanded series. Rows can be dragged up and down
+/// to reorder the seasons; the others open a gap and slide aside.
+fn season_rows(
+    ui: &mut Ui,
+    series: &SeriesView,
+    state: &mut LibraryUi,
+    actions: &mut Vec<Action>,
+) {
+    let list = Id::new(("library.seasons", &series.id));
+    let state_id = list.with("state");
+    let gap_id = |slot: usize| list.with(("gap", slot));
+    let mut entries: Vec<EntryView> = series.entries.clone();
+    let dragged = ui
+        .ctx
+        .dragged::<SeasonDrag>()
+        .filter(|drag| drag.list == list && drag.from < entries.len())
+        .map(|drag| drag.from);
+    let mut reorder: SeasonReorderState = ui.ctx.get(state_id);
+
+    let Some(from) = dragged else {
+        if reorder.active {
+            // The drag ended without a drop: the row is back in its place,
+            // which its gap was holding.
+            for slot in 0..=entries.len() {
+                ui.ctx.set(gap_id(slot), Spring::new(0.0));
+            }
+            ui.ctx.set(state_id, SeasonReorderState::default());
+        }
+        for (index, entry) in entries.iter().enumerate() {
+            season_row(ui, &series.id, list, index, entry, state);
+        }
+        return;
+    };
+
+    if !reorder.active {
+        // Open a gap where the row was, at once, so nothing moves yet.
+        let height = ui.ctx.drag_rect().map_or(0.0, |rect| rect.height()) + ui.spacing;
+        reorder = SeasonReorderState { active: true, slot: from, height };
+        ui.ctx.set(gap_id(from), Spring::new(height));
+    }
+
+    // Lay out the other rows with an animated gap before each, and remember
+    // where their resting centers are.
+    let mut centers = Vec::with_capacity(entries.len());
+    let mut area = Rect::NOTHING;
+    let mut gaps = 0.0;
+    let mut slot = 0;
+    for (index, entry) in entries.iter().enumerate() {
+        if index == from {
+            // The dragged row takes no space here. It is still drawn hidden,
+            // because its drag source draws the lifted copy under the pointer.
+            let rest = Rect::from_min_size(ui.next_pos(), vec2(ui.available_width(), 1.0e5));
+            let id = list.with(("row", entry.id.as_str()));
+            let selected = season_selected(&state.nav, &series.id, &entry.id);
+            let payload = SeasonDrag { list, from: index };
+            ui.in_rect(("dragged", index), rest, |ui| {
+                ui.opacity = 0.0;
+                ui.drag_source_id(id, payload, |ui| {
+                    season_row_visual(ui, id, &entry.name, selected);
+                });
+            });
+            continue;
+        }
+        let gap = ui
+            .ctx
+            .animate(gap_id(slot), if reorder.slot == slot { reorder.height } else { 0.0 }, Tuning::SMOOTH)
+            .max(0.0);
+        if gap > 0.25 {
+            ui.space(gap);
+        }
+        gaps += gap;
+        let r = season_row(ui, &series.id, list, index, entry, state);
+        let below_dragged = if index > from { reorder.height } else { 0.0 };
+        centers.push(r.rect.center().y - gaps + below_dragged);
+        area = area.union(r.rect);
+        slot += 1;
+    }
+    let gap = ui
+        .ctx
+        .animate(gap_id(slot), if reorder.slot == slot { reorder.height } else { 0.0 }, Tuning::SMOOTH)
+        .max(0.0);
+    if gap > 0.25 {
+        ui.space(gap);
+    }
+
+    // The row lands before the first one whose center is below its own.
+    // Outside the list it goes back to where it came from.
+    let reach = area.expand2(vec2(48.0, 28.0 + reorder.height));
+    let target = match (ui.ctx.drag_rect(), ui.ctx.input.pointer) {
+        (Some(lifted), Some(pointer)) if reach.contains(pointer) => {
+            centers.iter().filter(|&&center| center < lifted.center().y).count()
+        }
+        _ => from,
+    };
+    reorder.slot = target;
+    ui.ctx.set(state_id, reorder);
+
+    if ui.ctx.take_drop::<SeasonDrag>(reach).is_some() {
+        let entry = entries.remove(from);
+        entries.insert(target.min(entries.len()), entry);
+        // The row now fills the gap that was open for it.
+        for slot in 0..=entries.len() {
+            ui.ctx.set(gap_id(slot), Spring::new(0.0));
+        }
+        ui.ctx.set(state_id, SeasonReorderState::default());
+        actions.push(Action::ReorderEntries {
+            series: series.id.clone(),
+            order: entries.iter().map(|entry| entry.id.clone()).collect(),
+        });
+    }
+}
+
+/// One draggable season row; returns its drag source response.
+fn season_row(
+    ui: &mut Ui,
+    series_id: &str,
+    list: Id,
+    index: usize,
+    entry: &EntryView,
+    state: &mut LibraryUi,
+) -> Response {
+    let id = list.with(("row", entry.id.as_str()));
+    let selected = season_selected(&state.nav, series_id, &entry.id);
+    let payload = SeasonDrag { list, from: index };
+    let r = ui.drag_source_id(id, payload, |ui| {
+        season_row_visual(ui, id, &entry.name, selected);
+    });
+    if r.pressed && !selected {
+        state.nav = Nav::Season { series: series_id.to_string(), entry: entry.id.clone() };
+    }
+    ui.ctx.focusable(r.id);
+    if let Some(node) = ui.access(r.id, Role::Tab, r.rect) {
+        node.label(&entry.name).selected(selected);
+    }
+    ui.focus_ring(r.id, r.rect, 6.0);
+    r
+}
+
+/// Draws a season row's content in the current `Ui`.
+fn season_row_visual(ui: &mut Ui, id: Id, label: &str, selected: bool) {
+    let rect = ui.allocate(vec2(ui.available_width(), ROW_H));
+    let hovered = ui.ctx.input.pointer.is_some_and(|pointer| rect.contains(pointer));
+    paint_nav_row(ui, id, rect, SEASON_INDENT, label, selected, hovered, None);
 }
 
 /// The content for the current place in the tree.
