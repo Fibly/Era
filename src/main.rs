@@ -47,6 +47,8 @@ fn main() {
         return;
     };
 
+    #[cfg(era_stream_uploads)]
+    let graphics = rust_glass::app::GraphicsStartup::begin();
     let shared = Arc::new(Shared::new(data_dir()));
     // Subscribe before a fast local file can finish probing.
     player::spawn_pumps(shared.clone());
@@ -74,7 +76,11 @@ fn main() {
         icon: ui::brand::window_icon(),
         ..Default::default()
     };
-    if let Err(error) = rust_glass::run(options, app) {
+    #[cfg(era_stream_uploads)]
+    let result = rust_glass::app::run_prepared(options, app, graphics);
+    #[cfg(not(era_stream_uploads))]
+    let result = rust_glass::run(options, app);
+    if let Err(error) = result {
         eprintln!("Era exited with an error: {error}");
     }
     player::finish_shutdown(&shared);

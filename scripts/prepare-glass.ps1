@@ -14,7 +14,7 @@ if ($Text) {
     $version = '0.4.0'
     $folder = 'era-glass'
     $files += 'GUIDE.md'
-    $patches = @('glass-startup.patch', 'glass-mips.patch', 'glass-fonts.patch', 'glass-stream.patch')
+    $patches = @('glass-startup.patch', 'glass-mips.patch', 'glass-fonts.patch', 'glass-stream.patch', 'glass-overlap.patch')
 }
 $dependency = @($Metadata.packages | Where-Object name -eq $package)
 if ($dependency.Count -ne 1 -or $dependency[0].version -ne $version) {

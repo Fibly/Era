@@ -1,0 +1,136 @@
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -237,6 +237,7 @@
+     app: A,
+     ctx: Context,
+     fonts: Option<std::thread::JoinHandle<PreparedFonts>>,
++    graphics: GraphicsStartup,
+     options: Options,
+     live: Option<Live>,
+     proxy: EventLoopProxy<HostEvent>,
+@@ -255,12 +256,44 @@
+     window_dark: Option<bool>,
+ }
+
++/// Start loading Vulkan while the application initializes its media engine.
++/// The UI thread still owns the window and selects a compatible adapter.
++pub struct GraphicsStartup(Option<std::thread::JoinHandle<wgpu::Instance>>);
++
++impl GraphicsStartup {
++    /// Load the default backend without touching the window.
++    pub fn begin() -> Self {
++        let probe = if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
++            std::thread::Builder::new()
++                .name("graphics-loader".into())
++                .spawn(|| Gpu::instance_for(wgpu::Backends::VULKAN))
++                .ok()
++        } else {
++            None
++        };
++        Self(probe)
++    }
++}
++
+ /// Opens a window and runs `app` until the window closes.
+ ///
+ /// # Errors
+ ///
+ /// Returns an error when the window or the GPU cannot be set up.
+ pub fn run(options: Options, app: impl App + 'static) -> Result<(), String> {
++    run_prepared(options, app, GraphicsStartup::begin())
++}
++
++/// Runs the window using an earlier graphics loader.
++///
++/// # Errors
++///
++/// Returns an error if the event loop, window or graphics setup fails.
++pub fn run_prepared(
++    options: Options,
++    app: impl App + 'static,
++    graphics: GraphicsStartup,
++) -> Result<(), String> {
+     let start = Instant::now();
+     let el = EventLoop::<HostEvent>::with_user_event().build().map_err(|e| e.to_string())?;
+     // Resolve the UI fonts while the main thread initializes graphics.
+@@ -269,6 +302,7 @@
+         app,
+         ctx: Context::with_text(TextEngine::with_fonts(fontdb::Database::new())),
+         fonts: Some(fonts),
++        graphics,
+         options,
+         live: None,
+         proxy: el.create_proxy(),
+@@ -321,8 +355,7 @@
+         fit_on_screen(&window);
+         // Probing DX12 as well as Vulkan is expensive on Windows. Keep
+         // explicit backend choices and fall back if Vulkan cannot present.
+-        let connect = |backends| {
+-            let instance = Gpu::instance_for(backends);
++        let connect = |instance: wgpu::Instance| {
+             let surface = instance.create_surface(window.clone()).map_err(|e| e.to_string())?;
+             let gpu = Gpu::new(instance, Some(&surface), o.low_power)?;
+             Ok::<_, String>((gpu, surface))
+@@ -330,16 +363,20 @@
+         let (gpu, surface) = if cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none() {
+             // A software Vulkan adapter must not hide a hardware DX12 device.
+             use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
+-            match connect(wgpu::Backends::VULKAN) {
++            let instance = match self.graphics.0.take() {
++                Some(loader) => loader.join().map_err(|_| "Vulkan initialization failed")?,
++                None => Gpu::instance_for(wgpu::Backends::VULKAN),
++            };
++            match connect(instance) {
+                 Ok((gpu, surface))
+                     if matches!(gpu.adapter.get_info().device_type, IntegratedGpu | DiscreteGpu) =>
+                 {
+                     (gpu, surface)
+                 }
+-                _ => connect(wgpu::Backends::PRIMARY)?,
++                _ => connect(Gpu::instance())?,
+             }
+         } else {
+-            connect(wgpu::Backends::PRIMARY)?
++            connect(Gpu::instance())?
+         };
+         let caps = surface.get_capabilities(&gpu.adapter);
+         let format = caps
+@@ -358,8 +395,13 @@
+         config.present_mode =
+             if o.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+         config.desired_maximum_frame_latency = 1;
+-        surface.configure(&gpu.device, &config);
+-        let renderer = Renderer::new(&gpu, format);
++        // Keep swapchain creation on the window thread. Prepare pipelines
++        // independently before any frame commands can be submitted.
++        let renderer = std::thread::scope(|scope| {
++            let pipelines = scope.spawn(|| Renderer::new(&gpu, format));
++            surface.configure(&gpu.device, &config);
++            pipelines.join().expect("renderer initialization failed")
++        });
+         if let Some(fonts) = self.fonts.take() {
+             fonts.join().map_err(|_| "font discovery failed")?.install(&mut self.ctx.text);
+         }
+--- a/src/gpu/mod.rs
++++ b/src/gpu/mod.rs
+@@ -1162,7 +1162,10 @@
+             // Video normally retires exactly one image for each new frame.
+             // Only recycle an image the app has explicitly released. Keep
+             // fresh IDs so damage tracking still sees the picture change.
+-            let reuse = ctx.removed_images.last().copied().filter(|id| {
++            // Thumbnails arrive in batches. Only scan for a match when
++            // updating a streaming texture, usually once per frame.
++            let limit = if upload.recycle.is_some() { usize::MAX } else { 1 };
++            let reuse = ctx.removed_images.iter().rev().take(limit).copied().find(|id| {
+                 id.0 != 0 && self.images.get(&id.0).is_some_and(|(texture, _)| {
+                     texture.width() == upload.w && texture.height() == upload.h
+                 })
+@@ -2477,7 +2480,7 @@
+ fn stream_mips_match_reference() {
+     let gpu = Gpu::new(Gpu::instance(), None, true).unwrap();
+     let mut renderer = Renderer::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+-    for (w, h) in [(512, 256), (633, 391), (1024, 129), (1920, 1080), (3840, 2160)] {
++    for (w, h) in [(512, 256), (633, 391), (1024, 129), (129, 1024), (1920, 1080), (3840, 2160)] {
+         let mut old = None;
+         for seed in [17u32, 79] {
+             let mut expected: Vec<u8> = (0..w * h * 4u32)
