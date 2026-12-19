@@ -197,14 +197,21 @@ pub fn open_when_ready(
     source: &str,
     window: Option<std::sync::mpsc::Receiver<()>>,
 ) -> Result<(), String> {
-    if formats::extension(source).as_deref() == Some("exr") && Path::new(source).is_file() {
+    let path = Path::new(source);
+    let mut scan = crate::sequence::detect(shared, path);
+    if let Some((id, frames)) = scan.as_mut()
+        && (frames.len() > 1 || formats::extension(source).as_deref() == Some("exr"))
+    {
         if let Some(ready) = window && ready.recv().is_err() {
             return Ok(());
         }
-        crate::sequence::open(shared, Path::new(source), false);
+        crate::sequence::open(shared, path, std::mem::take(frames), *id);
         return Ok(());
     }
     let switch = shared.sequence.switching.lock().map_err(|_| "Cannot switch source")?;
+    if scan.is_some_and(|(id, _)| shared.sequence.generation() != id) {
+        return Ok(());
+    }
     let settings = shared.settings.get();
     // Only an initial local file can have a window still waiting for graphics.
     let prime = window.is_some() && Path::new(source).is_file();
@@ -993,7 +1000,7 @@ pub fn media_file_dialog(title: &str) -> rfd::FileDialog {
 
 /// Opens the file picker and plays the picked file. The dialog runs on its
 /// own thread so the UI keeps drawing.
-pub fn pick_video(shared: Arc<Shared>) {
+pub fn pick_media(shared: Arc<Shared>) {
     std::thread::spawn(move || {
         if let Some(path) = media_file_dialog("Open media").pick_file() {
             let _ = open_source(&shared, &path.to_string_lossy());

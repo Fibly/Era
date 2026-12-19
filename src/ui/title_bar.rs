@@ -130,7 +130,7 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
     let open_rect = Rect::from_min_size(vec2(full.min.x + 8.0, full.min.y), vec2(40.0, HEIGHT));
     let open_id = ui.id.with("open");
     let open = ui.interact(open_id, open_rect, Sense::Click);
-    let open_label = "Open video";
+    let open_label = "Open media";
     if let Some(node) = ui.access(open_id, rust_glass::accessibility::Role::Button, open_rect) {
         node.label(open_label);
     }
@@ -141,7 +141,7 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
     }
     ui.painter().icon(open_rect.center(), 16.0, Icon::Folder, glyph);
     if open.clicked {
-        player::pick_video(shared.clone());
+        player::pick_media(shared.clone());
     }
 
     // Library button beside it: same full-height icon button, toggling the
@@ -170,22 +170,6 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
         rust_glass::widgets::popup::tooltip(ui.ctx, library_id, library_rect, library_label);
     }
     ui.painter().icon(library_rect.center(), 15.0, Icon::Grid, glyph);
-    let sequence_rect = Rect::from_min_size(library_rect.min + vec2(42.0, 0.0), library_rect.size());
-    let sequence_id = ui.id.with("sequence");
-    let sequence = ui.interact(sequence_id, sequence_rect, Sense::Click);
-    let label = "Open image sequence";
-    if let Some(node) = ui.access(sequence_id, rust_glass::accessibility::Role::Button, sequence_rect) {
-        node.label(label);
-    }
-    if sequence.hovered {
-        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
-        ui.painter().fill(sequence_rect, 0.0, hover_fill);
-        rust_glass::widgets::popup::tooltip(ui.ctx, sequence_id, sequence_rect, label);
-    }
-    ui.painter().icon(sequence_rect.center(), 16.0, Icon::Photo, glyph);
-    if sequence.clicked {
-        crate::sequence::Player::pick(&shared);
-    }
     if library.clicked {
         shared.set_library_open(!library_open);
     }

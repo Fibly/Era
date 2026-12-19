@@ -22,7 +22,10 @@ seeking, and live-tunable glass appearance.
   maximize/restore, and close; aspect-ratio-locked resize drags; and
   automatic window fitting when a video loads.
 - **Folder playlists** — opening a video builds a playlist from its folder.
-  Autoplay continues to the next file, and `N` / `P` jump between videos.
+  Autoplay advances when another file is available. Play or Space replays
+  a finished file. Loop repeats the current video, audio or sequence until
+  disabled or Era closes. It overrides Autoplay without changing the saved
+  preference. Use `N` / `P` to jump between videos.
 - **Audio and subtitle tracks** — switch streams from the quick menu or
   settings. Era remembers your choices per series and re-applies them to
   similar videos, with a one-click "forget" action.
@@ -47,12 +50,13 @@ seeking, and live-tunable glass appearance.
 
 ## Image sequences
 
-Use the photo button next to Library or **Settings → Image Sequences →
-Open sequence**. Choose one frame from an EXR, PNG, JPEG, TIFF, BMP, TGA
+Use **Open media**, drop a file, or open it from Explorer. Choose any
+frame from an EXR, PNG, JPEG, TIFF, BMP, TGA
 or WebP sequence. Era matches the last number in the name and requires
 the same prefix, suffix and extension. Playback starts at the first
-available frame in numeric order and skips gaps. Opening an EXR normally
-shows just that image. Use N and P to browse individual stills in the folder.
+available frame in numeric order and skips gaps. To see the exact file you
+opened instead, press **C** and choose **View selected image only**.
+Single EXRs still use the color controls.
 Sequence images are limited to 8192 pixels on either axis and the decoder’s
 allocation limit. Large frames keep their resolution and need more memory.
 
@@ -79,7 +83,7 @@ text. Era ignores malformed sidecars and files larger than 64 KiB.
 Use **Choose** to load your own Blender, ACES or other compatible `.ocio`
 file. Leave the associated LUT folders beside it. Choose the input color
 space, display and view for the shot. Era remembers these choices and
-applies them to explicitly opened sequences and EXR stills. The display
+applies them to detected sequences and EXR stills. The display
 transform runs on floating-point values before conversion to the player's
 8-bit surface. Check the input space when changing productions.
 
