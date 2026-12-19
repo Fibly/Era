@@ -7,6 +7,48 @@ use std::time::Instant;
 
 #[test]
 #[ignore = "Requires a graphics adapter and a Windows desktop"]
+fn picture_zoom_respects_controls_and_file_changes() {
+    for (width, height) in [(760, 520), (1280, 800)] {
+        let shared = Arc::new(Shared::new(None));
+        let mut app = EraApp::new(shared.clone());
+        let mut head = Headless::new(width, height, 1.0).unwrap();
+        let picture = || crate::state::VideoFrame {
+            width: 8,
+            height: 4,
+            rgba: vec![255; 8 * 4 * 4],
+        };
+        let wheel = Event::Scroll(vec2(0.0, 56.0));
+        shared.video.push(picture(), &|| {});
+        let dt = 1.0 / 60.0;
+        let center = vec2(width as f32, height as f32) * 0.5;
+        head.step(&mut app, dt, &[Event::PointerMoved(center), wheel.clone()]);
+        assert!(app.video.zoom.scale() > 1.0);
+        shared.video.push(picture(), &|| {});
+        for key in ['+', '=', '+'] {
+            head.step(&mut app, dt, &[Event::Key(Key::Char(key))]);
+        }
+        assert_eq!(app.video.zoom.scale(), 2.0);
+
+        let controls = pill::rect_for(rect(0.0, 0.0, width as f32, height as f32));
+        head.step(&mut app, dt, &[Event::PointerMoved(controls.center()), wheel.clone()]);
+        assert_eq!(app.video.zoom.scale(), 2.0);
+        app.settings_open = true;
+        head.step(&mut app, dt, &[Event::PointerMoved(center), wheel, Event::Key(Key::Char('0'))]);
+        assert_eq!(app.video.zoom.scale(), 2.0);
+        app.settings_open = false;
+        head.step(&mut app, dt, &[Event::Key(Key::Char('0'))]);
+        assert_eq!(app.video.zoom.scale(), 1.0);
+        head.step(&mut app, dt, &[Event::Key(Key::Char('-'))]);
+        assert!(app.video.zoom.scale() < 1.0);
+        shared.sequence.stop();
+        head.step(&mut app, dt, &[]);
+        assert_eq!(app.video.zoom.scale(), 1.0);
+        player::shutdown(&shared);
+    }
+}
+
+#[test]
+#[ignore = "Requires a graphics adapter and a Windows desktop"]
 fn settings_keyboard_and_toast_lifetime() {
     for (width, height) in [(760, 520), (1280, 800)] {
         let shared = Arc::new(Shared::new(None));

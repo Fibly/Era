@@ -350,6 +350,15 @@ impl App for EraApp {
         let title_h = if fullscreen_layout { 0.0 } else { title_bar::HEIGHT };
         let video_area = Rect { min: vec2(0.0, title_h), max: vec2(screen.max.x, screen.max.y) };
 
+        self.video.zoom.reset_on_open(self.shared.sequence.generation());
+        let menu_open = self.settings_open
+            || ctx.popup_open(crate::ui::sequence_settings_id())
+            || ctx.popup_open(crate::ui::quick_settings_id())
+            || ctx.popup_open(crate::ui::quick_language_id());
+        if self.video.has_picture() && !menu_open && !self.pill.timeline_active() {
+            let controls = pill::rect_for(screen);
+            self.video.zoom.update(ctx, video_area, controls);
+        }
         let fit = self.draw_backdrop(ctx, video_area);
         self.subtitle_ui.draw(
             ctx,
@@ -359,6 +368,9 @@ impl App for EraApp {
             video_area,
             fit,
         );
+        if self.video.has_picture() && !menu_open {
+            self.video.zoom.draw_feedback(ctx, video_area);
+        }
         self.skip_indicator.draw(ctx, video_area);
         if title_h > 0.0 {
             title_bar::draw(ctx, screen, &self.shared, &self.title);
