@@ -9,7 +9,7 @@ use crate::sequence::Command;
 use crate::formats::{self, MediaKind};
 use crate::library::{Profile, TrackSig};
 use crate::state::{Cue, CueBitmap, PlayerTime, Shared, ToastIcon};
-use crate::{audio_meter, updates, video};
+use crate::{updates, video};
 use media_playback_engine::{
     audio::CpalAudioOutputConfig,
     core::{MediaTime, StreamKind},
@@ -34,6 +34,7 @@ use windows::Win32::{
 /// The engine plus the frame slot the conversion thread reads.
 pub struct EngineWiring {
     pub runtime: EngineRuntime,
+    pub monitor: media_playback_engine::audio::OutputMonitor,
     pub slot: LatestFrameSlot,
     pub frame_wake: Arc<video::FrameWake>,
 }
@@ -47,17 +48,16 @@ pub fn build_engine() -> EngineWiring {
     let renderer = Box::new(LatestFrameRenderer::with_slot(slot.clone(), move || {
         wake_signal.wake()
     }));
-    let runtime = match EngineBuilder::new()
+    let (builder, monitor) = EngineBuilder::new()
         .with_renderer(renderer)
         .with_ffmpeg_cpal_audio_output(CpalAudioOutputConfig::default())
-        .build()
-    {
+        .with_output_monitor();
+    let runtime = match builder.build() {
         Ok(runtime) => runtime,
         Err(audio_error) => {
             eprintln!(
                 "Audio output unavailable; falling back to silent playback: {audio_error}"
             );
-            let slot = LatestFrameSlot::new();
             let wake_signal = frame_wake.clone();
             let renderer = Box::new(LatestFrameRenderer::with_slot(slot.clone(), move || {
                 wake_signal.wake()
@@ -70,7 +70,7 @@ pub fn build_engine() -> EngineWiring {
                 .expect("failed to initialize Era media engine")
         }
     };
-    EngineWiring { runtime, slot, frame_wake }
+    EngineWiring { runtime, slot, frame_wake, monitor }
 }
 
 /// Overlap the engine's orderly shutdown with the window and GPU teardown.
@@ -122,7 +122,6 @@ pub fn spawn_background_pumps(shared: Arc<Shared>) {
     spawn_subtitle_pump(shared.clone());
     spawn_preview_worker(shared.clone());
     crate::media_library::spawn_metadata_worker(shared.clone());
-    audio_meter::start_monitor(shared.clone());
     updates::spawn_startup_check(shared);
 }
 

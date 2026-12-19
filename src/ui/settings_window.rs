@@ -467,6 +467,20 @@ fn appearance_pane(ui: &mut Ui, shared: &Arc<Shared>, icon: &mut AppIcon) {
             });
         });
     });
+    group(ui, "Audio visualizer", |ui| {
+        use crate::settings::AudioLayout;
+        SettingsRow::new("Album artwork").show(ui, |ui| {
+            let layout = shared.settings.get().audio_layout;
+            let labels = AudioLayout::ALL.map(|option| option.label().to_owned());
+            let index = AudioLayout::ALL.iter().position(|option| *option == layout);
+            let id = ui.make_id("audio-layout");
+            if let Some(i) = crate::ui::dropdown::select(ui, id, layout.label(), 205.0, &labels, index) {
+                shared.settings.update(|s| s.audio_layout = AudioLayout::ALL[i]);
+                shared.bump_settings();
+            }
+        });
+        ui.caption("Tracks without embedded artwork show bars only.");
+    });
     group(ui, "Window", |ui| {
         let mut pinned = player::pinned(shared);
         SettingsRow::new("Keep on top").show(ui, |ui| {

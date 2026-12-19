@@ -43,7 +43,7 @@ pub struct EraApp {
     title: String,
     error: Option<String>,
     cue: Option<crate::state::Cue>,
-    levels: [f32; 24],
+    pub(crate) visualizer: visualizer::Visualizer,
     toasts: Vec<toasts::Toast>,
     settings: crate::settings::Settings,
     library_ui: library_page::LibraryUi,
@@ -82,7 +82,7 @@ impl EraApp {
             title: String::new(),
             error: None,
             cue: None,
-            levels: [0.0; 24],
+            visualizer: Default::default(),
             toasts: Vec::new(),
             library_ui: library_page::LibraryUi::default(),
             library_view: crate::media_library::LibraryView::default(),
@@ -176,7 +176,7 @@ impl EraApp {
             };
         };
         if self.kind == MediaKind::Audio {
-            visualizer::draw(ctx, video_area, &self.levels);
+            self.visualizer.draw(ctx, video_area);
             return fit;
         }
         if self.video.has_picture() {
@@ -301,7 +301,11 @@ impl App for EraApp {
         self.title = crate::library::file_name(&source);
         self.error = self.shared.error.lock().ok().and_then(|error| error.clone());
         self.cue = self.shared.cue.lock().ok().and_then(|cue| cue.clone());
-        self.levels = self.shared.levels.lock().map(|levels| *levels).unwrap_or([0.0; 24]);
+        let audio = self.kind == MediaKind::Audio && !browsing;
+        self.visualizer.sync(
+            ctx, &self.shared, audio.then_some(source.as_str()),
+            self.settings.audio_layout, self.playing,
+        );
 
         // The library page replaces the player surface entirely: no media
         // shortcuts, no controls, no seek previews while browsing.

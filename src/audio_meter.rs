@@ -1,130 +1,127 @@
-//! Default audio endpoint peak metering for the dot-matrix audio visualizer.
+//! A window of actual output frames. No capture device or analysis thread.
+use media_playback_engine::audio::OutputMonitor;
+use std::f32::consts::TAU;
 
-use crate::state::{MediaKind, Shared};
-use media_playback_engine::engine::PlaybackState;
-use std::sync::Arc;
-use std::time::Duration;
-use windows::Win32::{
-    Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator},
-    Media::Audio::Endpoints::IAudioMeterInformation,
-    System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED},
-};
+const N: usize = 2048;
+pub const BANDS: usize = 30;
 
-/// How many dots the visualizer renders.
-const BAR_COUNT: usize = 24;
-
-/// The visualizer rests at these levels while nothing plays.
-const IDLE_BARS: [f32; BAR_COUNT] = [0.0; BAR_COUNT];
-
-/// Deltas below this are invisible at bar size; skipping them avoids waking
-/// the UI every tick with identical payloads.
-const LEVEL_EPSILON: f32 = 0.004;
-
-const TICK: Duration = Duration::from_millis(50);
-
-/// Starts the level meter thread. Levels are published only while an audio
-/// track is playing; one idle frame settles the bars when playback stops.
-pub fn start_monitor(shared: Arc<Shared>) {
-    let _ = std::thread::Builder::new()
-        .name("era-audio-levels".to_string())
-        .spawn(move || run(&shared));
+pub struct Spectrum {
+    samples: Vec<[f32; 2]>,
+    window: Vec<f32>,
+    scratch: Vec<[f32; 2]>,
+    pub levels: [f32; BANDS],
 }
 
-fn run(shared: &Shared) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+impl Default for Spectrum {
+    fn default() -> Self {
+        Self {
+            samples: vec![[0.0; 2]; N],
+            window: (0..N)
+                .map(|i| 0.5 - 0.5 * (TAU * i as f32 / N as f32).cos())
+                .collect(),
+            scratch: vec![[0.0; 2]; N],
+            levels: [0.0; BANDS],
+        }
+    }
+}
+
+impl Spectrum {
+    pub fn update(&mut self, monitor: &mut OutputMonitor, reduced_motion: bool) {
+        // Keep the latest window even after a slow UI frame.
+        for _ in 0..4 {
+            let count = monitor.read(&mut self.scratch);
+            if count == 0 {
+                break;
+            }
+            self.samples.rotate_left(count);
+            self.samples[N - count..].copy_from_slice(&self.scratch[..count]);
+            if count < N {
+                break;
+            }
+        }
+        let targets = self.analyze(monitor.sample_rate());
+        for (level, target) in self.levels.iter_mut().zip(targets) {
+            let gain = if reduced_motion {
+                0.32
+            } else if target > *level {
+                0.72
+            } else {
+                0.22
+            };
+            *level += (target - *level) * gain;
+        }
     }
 
-    let mut meter: Option<IAudioMeterInformation> = None;
-    let mut level = 0.0_f32;
-    let mut tick = 0.0_f32;
-    let mut last_bars: Option<[f32; BAR_COUNT]> = None;
-    let mut idle_settled = false;
-
-    loop {
-        let active = shared.current_kind() == MediaKind::Audio && is_playing(shared);
-        if !active && level < 0.01 {
-            // Fully idle: drop the endpoint meter and sleep until either an
-            // audio track opens or playback starts again.
-            meter = None;
-            if !idle_settled {
-                if let Ok(mut bars) = shared.levels.lock() {
-                    *bars = IDLE_BARS;
+    fn analyze(&mut self, rate: u32) -> [f32; BANDS] {
+        let mut bands = [0.0_f32; BANDS];
+        if rate == 0 {
+            return bands;
+        }
+        // One complex FFT packs left and right. Summing mirrored bin
+        // energies cancels cross terms, preserving even out-of-phase stereo.
+        for (i, &[left, right]) in self.samples.iter().enumerate() {
+            let j = i.reverse_bits() >> (usize::BITS - N.ilog2());
+            self.scratch[j] = [left * self.window[i], right * self.window[i]];
+        }
+        for stage in 1..=N.ilog2() {
+            let size = 1 << stage;
+            let (sin, cos) = (-TAU / size as f32).sin_cos();
+            for block in self.scratch.chunks_exact_mut(size) {
+                let (low, high) = block.split_at_mut(size / 2);
+                let (mut re, mut im) = (1.0, 0.0);
+                for (a, b) in low.iter_mut().zip(high) {
+                    let x = re * b[0] - im * b[1];
+                    let y = im * b[0] + re * b[1];
+                    *b = [a[0] - x, a[1] - y];
+                    *a = [a[0] + x, a[1] + y];
+                    (re, im) = (re * cos - im * sin, im * cos + re * sin);
                 }
-                shared.wake();
-                idle_settled = true;
             }
-            std::thread::sleep(Duration::from_millis(200));
-            continue;
         }
-        idle_settled = false;
-
-        if meter.is_none() {
-            meter = init_meter();
-        }
-        let peak = meter
-            .as_ref()
-            .and_then(|meter| unsafe { meter.GetPeakValue() }.ok())
-            .unwrap_or(0.0);
-        let target = if active { peak } else { 0.0 };
-        // Fast fall, slow rise keeps the waveform lively but smooth.
-        level = target.max(level * 0.86);
-        // Raw peaks are perceptually tiny (speech sits around 0.02);
-        // compress and boost so the waveform visibly dances.
-        let boost = level.clamp(0.0, 1.0).powf(0.45) * 1.35;
-        // A tiny hash gives each dot its own noise per tick.
-        let noise = |seed: f32| {
-            let value = (seed * 12.989_8).sin() * 43758.545_3;
-            value - value.floor()
-        };
-        // Spectrum shaping: left dots carry the low end (loud, slow) and the
-        // right dots carry the highs (quiet, fast), so the row reads as an
-        // equalizer instead of one wave repeating across the dots.
-        let bars: [f32; BAR_COUNT] = std::array::from_fn(|index| {
-            let position = index as f32 / (BAR_COUNT - 1) as f32;
-            let weight = 1.0 - 0.72 * position;
-            let speed = 0.55 + 2.1 * position * position;
-            let phase = index as f32 * 2.399_963;
-            let wobble = (tick * speed + phase).sin().abs();
-            let jitter = noise(index as f32 + tick * 0.37) * 0.25;
-            (boost * weight * (0.55 + 0.45 * wobble + jitter)).clamp(0.05, 1.0)
-        });
-        tick += 1.0;
-        if bars_changed(last_bars, bars) {
-            if let Ok(mut slot) = shared.levels.lock() {
-                *slot = bars;
+        let power = |[x, y]: [f32; 2]| x * x + y * y;
+        let mut bin = 1;
+        let ceiling = 18000.0_f32.min(rate as f32 * 0.5);
+        for (i, level) in bands.iter_mut().enumerate() {
+            let f = (i + 1) as f32 / BANDS as f32;
+            let upper = 120.0 * ((1.0 + ceiling / 120.0).powf(f) - 1.0);
+            let end = (upper * N as f32 / rate as f32).ceil() as usize;
+            let mut energy = 0.0;
+            // Reserve a bin for each low band when FFT resolution is
+            // coarser than the logarithmic spacing.
+            let end = end.max(bin + 1).min(N / 2);
+            while bin < end {
+                energy += power(self.scratch[bin]) + power(self.scratch[N - bin]);
+                bin += 1;
             }
-            shared.wake();
-            last_bars = Some(bars);
+            // Logarithmic amplitude, with a floor at -66 dB.
+            let db = 10.0 * (energy * 4.0 / (N * N) as f32).max(1e-9).log10();
+            *level = ((db + 66.0) / 60.0).clamp(0.0, 1.0);
         }
-        std::thread::sleep(TICK);
+        bands
     }
 }
 
-fn is_playing(shared: &Shared) -> bool {
-    let Ok(runtime) = shared.runtime.try_lock() else {
-        return false;
-    };
-    runtime.playback_state() == PlaybackState::Playing
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn init_meter() -> Option<IAudioMeterInformation> {
-    unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let device = enumerator
-            .GetDefaultAudioEndpoint(eRender, eMultimedia)
-            .ok()?;
-        device.Activate(CLSCTX_ALL, None).ok()
-    }
-}
-
-fn bars_changed(previous: Option<[f32; BAR_COUNT]>, bars: [f32; BAR_COUNT]) -> bool {
-    match previous {
-        None => true,
-        Some(previous) => previous
-            .iter()
-            .zip(&bars)
-            .any(|(old, new)| (old - new).abs() > LEVEL_EPSILON),
+    #[test]
+    fn silence_and_opposite_phase_stereo_are_distinct() {
+        let mut spectrum = Spectrum::default();
+        assert_eq!(spectrum.analyze(48000), [0.0; BANDS]);
+        for (hz, expected) in [(94.0, 2), (1000.0, 13), (8000.0, 25)] {
+            for (i, sample) in spectrum.samples.iter_mut().enumerate() {
+                let v = 0.2 * (TAU * hz * i as f32 / 48000.0).sin();
+                *sample = [v, -v];
+            }
+            let bands = spectrum.analyze(48000);
+            let peak = (0..BANDS)
+                .max_by(|&a, &b| bands[a].total_cmp(&bands[b]))
+                .unwrap();
+            assert!(
+                peak.abs_diff(expected) <= 1 && bands[peak] > 0.7,
+                "{bands:?}"
+            );
+        }
     }
 }

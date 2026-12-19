@@ -45,6 +45,14 @@ seeking, and live-tunable glass appearance.
 - **Single instance** — launching Era again (for example "Open with" on a
   media file while it runs) hands the file to the running player.
 
+## Audio visualizer
+
+**Settings → Appearance → Album artwork** controls whether the visualizer
+shows a cover and backdrop (default), a soft backdrop, a cover above the
+bars or bars alone. Files without readable embedded artwork show just
+the bars. They follow Era’s output from low to high frequencies. Pausing
+stops analysis, and Bars only skips artwork decoding.
+
 ## Image sequences
 
 Use the photo button next to Library or **Settings → Image Sequences →
@@ -162,7 +170,7 @@ src/
   library.rs       folder playlists and per-series track memory
   settings.rs      persisted settings (settings.json)
   thumbnail.rs     scrubber-hover thumbnail decoder
-  audio_meter.rs   WASAPI endpoint meter for the visualizer
+  audio_meter.rs   frequency analysis of the player’s stereo output
   updates.rs       self-updating against the signed release manifest
   window_frame.rs  aspect-ratio-locked resize drags (Win32 subclass)
 ```
