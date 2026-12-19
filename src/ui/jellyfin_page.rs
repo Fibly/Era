@@ -345,7 +345,7 @@ fn server_view(
             for chunk in snapshot.libraries.chunks(per_row(ui, 260.0)) {
                 ui.horizontal(|ui| {
                     for library in chunk {
-                        if library_card(ui, &library.name, library.items.len(), 260.0) {
+                        if library_card(ui, state, library, 260.0) {
                             actions.push(Action::OpenLibrary {
                                 source: source.to_string(),
                                 library: library.id.clone(),
@@ -775,12 +775,18 @@ fn card_detail(item: &JfItem) -> String {
     parts.join(" · ")
 }
 
-/// A wide tile for a server library; also used by the library page's home
-/// section. Returns true when clicked.
-pub(crate) fn library_card(ui: &mut Ui, name: &str, count: usize, width: f32) -> bool {
+/// A wide tile for a server library with a thumbnail taken from its first
+/// downloaded item poster; also used by the library page's home section.
+/// Returns true when clicked.
+pub(crate) fn library_card(
+    ui: &mut Ui,
+    state: &mut JellyfinUi,
+    library: &crate::jellyfin::JfLibrary,
+    width: f32,
+) -> bool {
     let r = ui.allocate_response(vec2(width, 86.0), Sense::Click);
     if let Some(node) = ui.access(r.id, Role::Button, r.rect) {
-        node.label(name);
+        node.label(&library.name);
     }
     ui.ctx.focusable(r.id);
     if r.hovered {
@@ -799,26 +805,37 @@ pub(crate) fn library_card(ui: &mut Ui, name: &str, count: usize, width: f32) ->
         (Color::hex(0xEAEAEC), Color::hex(0xBEC0C4), Color::gray(0.28))
     };
     let text_color = ui.surface.text_color();
+    let placeholder = if dark { Color::white(0.07) } else { Color::black(0.06) };
+    let thumb = Rect::from_min_size(r.rect.min + vec2(6.0, 6.0), vec2(112.0, 74.0));
+    // The first item that has a downloaded poster stands in for the library.
+    let image = library
+        .items
+        .iter()
+        .find_map(|item| item.image_path.as_deref())
+        .and_then(|path| state.thumbnail(ui.ctx, Some(path)));
     let label_st = TextStyle::new(13.5).weight(Weight::Semibold);
-    let label = ellipsize(ui.ctx, name, &label_st, width - 82.0);
+    let text_w = (width - thumb.width() - 30.0).max(60.0);
+    let label = ellipsize(ui.ctx, &library.name, &label_st, text_w);
     let label_layout = ui.layout_text(&label, &label_st);
-    let caption = format!("{} items", count);
+    let caption = format!("{} items", library.items.len());
     let caption_layout = ui.layout_text(&caption, &TextStyle::new(11.5));
     let mut p = ui.painter();
     p.fill(r.rect, 10.0, fill);
-    let tile = Rect::from_center_size(
-        vec2(r.rect.min.x + 34.0, r.rect.center().y),
-        Vec2::splat(40.0),
-    );
-    p.gradient(tile, 9.0, tile_top, tile_bottom, vec2(0.0, 1.0));
-    p.icon(tile.center(), 18.0, Icon::Layers, glyph);
+    p.fill(thumb, 8.0, placeholder);
+    if let Some((id, img_w, img_h)) = image {
+        p.image(thumb, 8.0, id, artwork::cover_uv(img_w, img_h, thumb), Color::WHITE);
+    } else {
+        p.gradient(thumb, 8.0, tile_top, tile_bottom, vec2(0.0, 1.0));
+        p.icon(thumb.center(), 20.0, Icon::Layers, glyph);
+    }
+    let text_x = thumb.max.x + 14.0;
     p.text(
-        vec2(r.rect.min.x + 64.0, r.rect.center().y - label_layout.size.y - 2.0),
+        vec2(text_x, r.rect.center().y - label_layout.size.y - 2.0),
         &label_layout,
         text_color,
     );
     p.text(
-        vec2(r.rect.min.x + 64.0, r.rect.center().y + 2.0),
+        vec2(text_x, r.rect.center().y + 2.0),
         &caption_layout,
         text_color.fade(0.6),
     );
@@ -874,8 +891,13 @@ mod tests {
             {
                 let mut ui = Ui::new(&mut ctx, layer, Id::new("jellyfin.test.ui"), area);
                 let movie = episode(1, false);
-                assert!(!item_card(&mut ui, &mut state, &movie, 280.0));
-                assert!(!library_card(&mut ui, "Movies", 12, 260.0));
+            assert!(!item_card(&mut ui, &mut state, &movie, 280.0));
+            let library = crate::jellyfin::JfLibrary {
+                id: "lib".to_string(),
+                name: "Movies".to_string(),
+                items: vec![episode(1, false)],
+            };
+            assert!(!library_card(&mut ui, &mut state, &library, 260.0));
                 episode_row(&mut ui, &mut state, &episode(2, true), 0, "jf1", &mut actions);
             }
             assert!(actions.is_empty());

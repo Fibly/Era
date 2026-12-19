@@ -1107,7 +1107,7 @@ fn home_view(
                 ui.space(14.0);
             }
             if !view.series.is_empty() {
-                ui.strong("All films");
+                ui.strong("Local films");
                 ui.space(8.0);
                 let card_w = fit_card_width(ui.available_width());
                 for chunk in view.series.chunks(per_row(ui, card_w)) {
@@ -1211,8 +1211,8 @@ fn jellyfin_sections(
                     for library in chunk {
                         if crate::ui::jellyfin_page::library_card(
                             ui,
-                            &library.name,
-                            library.items.len(),
+                            &mut state.jellyfin,
+                            library,
                             260.0,
                         ) {
                             state.nav = Nav::Jellyfin(crate::ui::jellyfin_page::View::Library {

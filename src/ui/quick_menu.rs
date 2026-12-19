@@ -126,7 +126,9 @@ pub fn language_menu(ctx: &mut Context, shared: &Arc<Shared>, anchor: Rect) {
                     let index = track.index;
                     let worker = shared.clone();
                     std::thread::spawn(move || {
-                        let _ = player::select_audio_track(&worker, index);
+                        if let Err(error) = player::select_audio_track(&worker, index) {
+                            worker.set_error(Some(error));
+                        }
                     });
                 }
             }
@@ -148,7 +150,9 @@ pub fn language_menu(ctx: &mut Context, shared: &Arc<Shared>, anchor: Rect) {
                     let index = track.index;
                     let worker = shared.clone();
                     std::thread::spawn(move || {
-                        let _ = player::select_subtitle_track(&worker, index);
+                        if let Err(error) = player::select_subtitle_track(&worker, index) {
+                            worker.set_error(Some(error));
+                        }
                     });
                 }
             }

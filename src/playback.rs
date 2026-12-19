@@ -274,7 +274,15 @@ fn resolve(shared: &Shared, request: &PlayRequest) -> Result<Resolved, String> {
                 return Err("Sign in to this Jellyfin server again.".to_string());
             }
             let client = JellyfinClient::from_source(jellyfin).map_err(|error| error.to_string())?;
-            let plan = client.resolve_playback(item_id).map_err(|error| error.to_string())?;
+            let mut plan = client.resolve_playback(item_id).map_err(|error| error.to_string())?;
+            // PlaybackInfo responses frequently omit UserData for the
+            // requesting user, so the server's position alone is not enough.
+            // The cached catalog snapshot is what the resume row displays;
+            // fall back to it before starting from zero.
+            if plan.resume.is_none() {
+                plan.resume =
+                    snapshot_resume(shared.jellyfin.snapshot(source_id).as_ref(), item_id);
+            }
             let auth = client.auth_headers();
             let candidates: Vec<PlaybackCandidate> = plan
                 .candidates
@@ -322,6 +330,28 @@ fn resolve(shared: &Shared, request: &PlayRequest) -> Result<Resolved, String> {
             })
         }
     }
+}
+
+/// The saved resume position for `item_id` from a catalog snapshot, used
+/// when the server's PlaybackInfo does not carry UserData. Played items and
+/// positions under five seconds never resume.
+fn snapshot_resume(
+    snapshot: Option<&crate::jellyfin::JellyfinSnapshot>,
+    item_id: &str,
+) -> Option<f64> {
+    let snapshot = snapshot?;
+    snapshot
+        .resume
+        .iter()
+        .chain(
+            snapshot
+                .libraries
+                .iter()
+                .flat_map(|library| library.items.iter()),
+        )
+        .find(|item| item.id == item_id)
+        .filter(|item| !item.user_data.played && item.user_data.position_seconds > 5.0)
+        .map(|item| item.user_data.position_seconds)
 }
 
 fn stop_previous_report(shared: &Shared, new_generation: u64) {
@@ -375,6 +405,21 @@ pub fn open_request(
             return Ok(());
         }
     };
+
+    // Diagnostic honesty: a transcoded (HLS) stream carries only the audio
+    // track the server picked and no subtitle streams, so say why track
+    // switching is limited for this item.
+    if matches!(resolved.origin, PlayOrigin::Jellyfin { .. })
+        && resolved
+            .candidates
+            .first()
+            .is_some_and(|candidate| candidate.label != "direct")
+    {
+        shared.notify(
+            "Playing via a transcoded stream",
+            Some("The server is transcoding this item; audio and subtitle switching is limited.".to_string()),
+        );
+    }
 
     let generation = GENERATION.fetch_add(1, Ordering::AcqRel);
     let first = resolved
@@ -957,6 +1002,57 @@ mod tests {
         // A second probe (for example after a fallback) must not re-report.
         on_first_probe(&shared);
         assert!(session_snapshot(&shared).unwrap().started_reported);
+    }
+
+    fn catalog_item(item_id: &str, position_seconds: f64, played: bool) -> crate::jellyfin::JfItem {
+        crate::jellyfin::JfItem {
+            id: item_id.to_string(),
+            name: "Episode".to_string(),
+            kind: "Episode".to_string(),
+            overview: None,
+            year: None,
+            runtime_seconds: 1800.0,
+            image_tag: None,
+            image_path: None,
+            user_data: crate::jellyfin::JfUserData {
+                position_seconds,
+                played,
+                played_percentage: None,
+            },
+            series_id: None,
+            series_name: None,
+            season_id: None,
+            season_name: None,
+            index_number: None,
+            parent_index_number: None,
+        }
+    }
+
+    #[test]
+    fn snapshot_resume_falls_back_to_the_cached_position() {
+        let mut snapshot = crate::jellyfin::JellyfinSnapshot::default();
+        snapshot.resume = vec![catalog_item("e1", 600.0, false)];
+        // In the resume row, in a library, played, barely started, missing.
+        assert_eq!(snapshot_resume(Some(&snapshot), "e1"), Some(600.0));
+
+        let mut library_snapshot = crate::jellyfin::JellyfinSnapshot::default();
+        library_snapshot.libraries.push(crate::jellyfin::JfLibrary {
+            id: "lib".to_string(),
+            name: "Shows".to_string(),
+            items: vec![catalog_item("e2", 90.5, false)],
+        });
+        assert_eq!(snapshot_resume(Some(&library_snapshot), "e2"), Some(90.5));
+
+        let mut played = crate::jellyfin::JellyfinSnapshot::default();
+        played.resume = vec![catalog_item("e3", 600.0, true)];
+        assert_eq!(snapshot_resume(Some(&played), "e3"), None);
+
+        let mut fresh = crate::jellyfin::JellyfinSnapshot::default();
+        fresh.resume = vec![catalog_item("e4", 2.0, false)];
+        assert_eq!(snapshot_resume(Some(&fresh), "e4"), None);
+
+        assert_eq!(snapshot_resume(Some(&snapshot), "missing"), None);
+        assert_eq!(snapshot_resume(None, "e1"), None);
     }
 }
 

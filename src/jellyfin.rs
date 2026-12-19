@@ -491,6 +491,11 @@ fn episode_queue_title(episode: &JfItem) -> String {
 }
 
 fn playback_info_body(user_id: &str) -> Value {
+    // The device profile mirrors what the engine (FFmpeg) can actually play.
+    // The subtitle profiles are critical: with an empty list the server
+    // assumes no subtitle can be delivered, burns them in, and everything
+    // transcodes to HLS — which carries a single audio track and no subtitle
+    // streams, so the track menus come up empty.
     json!({
         "UserId": user_id,
         "EnableDirectPlay": true,
@@ -502,10 +507,10 @@ fn playback_info_body(user_id: &str) -> Value {
         "DeviceProfile": {
             "MaxStreamingBitrate": 140_000_000,
             "DirectPlayProfiles": [{
-                "Container": "mkv,mp4,m4v,mov,webm,avi,ts,m2ts,mpegts,flv,wmv,mpg,mpeg,ogv,3gp",
+                "Container": "mkv,mp4,m4v,mov,webm,avi,ts,m2ts,mpegts,flv,wmv,mpg,mpeg,ogv,3gp,asf,divx,mts,m2t,trp,vob",
                 "Type": "Video",
-                "VideoCodec": "h264,hevc,vp8,vp9,av1,mpeg4,mpeg2video,vc1,wmv3",
-                "AudioCodec": "aac,ac3,eac3,dts,flac,mp3,opus,vorbis,pcm_s16le,pcm_s24le,pcm_f32le,truehd,alac"
+                "VideoCodec": "h264,hevc,vp8,vp9,av1,mpeg4,mpeg2video,mpeg1video,vc1,wmv3,h263,theora,mjpeg",
+                "AudioCodec": "aac,ac3,eac3,dts,dca,flac,mp3,mp2,opus,vorbis,pcm_s16le,pcm_s24le,pcm_f32le,truehd,alac,wmapro,wmav2"
             }],
             "TranscodingProfiles": [{
                 "Container": "ts",
@@ -518,7 +523,24 @@ fn playback_info_body(user_id: &str) -> Value {
                 "MinSegments": 1,
                 "BreakOnNonKeyFrames": true
             }],
-            "SubtitleProfiles": []
+            "SubtitleProfiles": [
+                { "Format": "srt", "Method": "External" },
+                { "Format": "srt", "Method": "Embed" },
+                { "Format": "subrip", "Method": "External" },
+                { "Format": "subrip", "Method": "Embed" },
+                { "Format": "ass", "Method": "External" },
+                { "Format": "ass", "Method": "Embed" },
+                { "Format": "ssa", "Method": "External" },
+                { "Format": "ssa", "Method": "Embed" },
+                { "Format": "vtt", "Method": "External" },
+                { "Format": "vtt", "Method": "Embed" },
+                { "Format": "pgssub", "Method": "Embed" },
+                { "Format": "pgssub", "Method": "Encode" },
+                { "Format": "dvdsub", "Method": "Embed" },
+                { "Format": "dvbsub", "Method": "Embed" },
+                { "Format": "sub", "Method": "Embed" },
+                { "Format": "smi", "Method": "Embed" }
+            ]
         }
     })
 }
