@@ -24,6 +24,8 @@ pub struct EraApp {
     startup: Option<mpsc::Sender<()>>,
     #[cfg(era_stream_uploads)]
     first_paint: Option<crate::video::first_picture::Opening>,
+    #[cfg(era_stream_uploads)]
+    presentation: crate::video::first_picture::PresentationWarmup,
     video: video_layer::VideoLayer,
     subtitle_ui: subtitles::SubtitleUi,
     preview_ui: seek_preview::PreviewUi,
@@ -64,6 +66,8 @@ impl EraApp {
             startup: None,
             #[cfg(era_stream_uploads)]
             first_paint: None,
+            #[cfg(era_stream_uploads)]
+            presentation: Default::default(),
             video: video_layer::VideoLayer::default(),
             subtitle_ui: subtitles::SubtitleUi::default(),
             preview_ui: seek_preview::PreviewUi::default(),
@@ -108,10 +112,13 @@ impl EraApp {
     }
 
     fn open_media(&self, source: &str) {
+        self.open_request(crate::playback::PlayRequest::local(source));
+    }
+
+    fn open_request(&self, request: crate::playback::PlayRequest) {
         let shared = self.shared.clone();
-        let source = source.to_string();
         std::thread::spawn(move || {
-            if let Err(error) = player::open_source(&shared, &source) {
+            if let Err(error) = crate::playback::open_request(&shared, request, None) {
                 shared.set_error(Some(error));
             }
         });
@@ -152,10 +159,15 @@ impl EraApp {
         }
     }
 
-    /// The picture, the audio visualizer and the empty-state hint. Returns
-    /// the video area and the letterboxed fit rect.
-    fn draw_backdrop(&mut self, ctx: &mut Context, video_area: Rect) -> Rect {
-        let fit;
+    /// Update the picture and return its fitted rectangle for subtitles.
+    fn draw_backdrop(&mut self, ctx: &mut Context, video_area: Rect, menu_open: bool) -> Rect {
+        let fit = self.video.fit(video_area);
+        if fit.is_positive() && !menu_open && !self.pill.timeline_active() {
+            let controls = pill::rect_for(ctx.screen);
+            self.video.zoom.update(ctx, video_area, fit, controls);
+        } else {
+            self.video.zoom.cancel_pan();
+        }
         {
             let empty = self.kind != MediaKind::Audio
                 && self.title.is_empty()
@@ -169,11 +181,7 @@ impl EraApp {
             };
             let mut painter = ctx.background();
             painter.fill(video_area.expand(64.0), 0.0, backdrop);
-            fit = if self.kind == MediaKind::Audio {
-                Rect::NOTHING
-            } else {
-                self.video.draw(&mut painter, video_area)
-            };
+            self.video.draw(&mut painter, video_area, fit);
         };
         if self.kind == MediaKind::Audio {
             self.visualizer.draw(ctx, video_area);
@@ -195,10 +203,16 @@ impl App for EraApp {
             self.shared.store_waker(waker);
         }
         #[cfg(era_stream_uploads)]
-        drop(self.first_paint.take());
+        {
+            drop(self.first_paint.take());
+            self.presentation.release();
+        }
         if let Some(ready) = self.startup.take() {
             let _ = ready.send(());
         }
+        // Folder enumeration, preview workers and update checks are not
+        // needed to decode the first picture or create the window.
+        player::spawn_background_pumps(self.shared.clone());
         ctx.theme.dark = true;
         ctx.clear_color = Color::BLACK;
     }
@@ -225,6 +239,9 @@ impl App for EraApp {
         let Some(opening) = self.shared.video.with_first_picture(|picture| {
             crate::video::first_picture::paint(&self.shared, window, picture)
         }) else { return false };
+        if opening.is_some() {
+            self.presentation.start(self.shared.hwnd() as isize);
+        }
         self.first_paint = opening;
         true
     }
@@ -239,6 +256,8 @@ impl App for EraApp {
         // Closing during graphics setup must release the waiting opener
         // without starting the playback clock.
         drop(self.startup.take());
+        // If the swapchain is in progress, keep its driver loaded until
+        // the graphics worker finishes. Dropping the app releases it.
         #[cfg(era_stream_uploads)]
         drop(self.first_paint.take());
         player::begin_shutdown(&self.shared);
@@ -298,7 +317,8 @@ impl App for EraApp {
         self.playing = self.shared.playing.load(Ordering::Acquire);
         self.time = self.shared.time.lock().map(|time| *time).unwrap_or_default();
         let source = self.shared.current_source();
-        self.title = crate::library::file_name(&source);
+        self.title = crate::playback::current_title(&self.shared)
+            .unwrap_or_else(|| crate::library::file_name(&source));
         self.error = self.shared.error.lock().ok().and_then(|error| error.clone());
         self.cue = self.shared.cue.lock().ok().and_then(|cue| cue.clone());
         let audio = self.kind == MediaKind::Audio && !browsing;
@@ -310,6 +330,7 @@ impl App for EraApp {
         // The library page replaces the player surface entirely: no media
         // shortcuts, no controls, no seek previews while browsing.
         if browsing {
+            self.video.zoom.cancel_pan();
             self.refresh_library(ctx);
             let screen = ctx.screen;
             let fullscreen_layout = crate::window_frame::fullscreen_layout();
@@ -330,7 +351,9 @@ impl App for EraApp {
             );
             self.handle_library_actions(actions);
             if ctx.input.take_key(Key::Escape) {
-                if self.library_ui.pick_open() {
+                if self.library_ui.source_open() {
+                    self.library_ui.close_source();
+                } else if self.library_ui.pick_open() {
                     self.library_ui.close_pick();
                 } else if self.library_ui.add_open() {
                     self.library_ui.close_add();
@@ -354,7 +377,12 @@ impl App for EraApp {
         let title_h = if fullscreen_layout { 0.0 } else { title_bar::HEIGHT };
         let video_area = Rect { min: vec2(0.0, title_h), max: vec2(screen.max.x, screen.max.y) };
 
-        let fit = self.draw_backdrop(ctx, video_area);
+        self.video.zoom.reset_on_open(self.shared.sequence.generation());
+        let menu_open = self.settings_open
+            || ctx.popup_open(crate::ui::sequence_settings_id())
+            || ctx.popup_open(crate::ui::quick_settings_id())
+            || ctx.popup_open(crate::ui::quick_language_id());
+        let fit = self.draw_backdrop(ctx, video_area, menu_open);
         self.subtitle_ui.draw(
             ctx,
             &self.cue,
@@ -363,6 +391,10 @@ impl App for EraApp {
             video_area,
             fit,
         );
+        if self.video.has_picture() && !menu_open {
+            let toast_height = self.toasts.len() as f32 * toasts::ROW;
+            self.video.zoom.draw_feedback(ctx, video_area, toast_height);
+        }
         self.skip_indicator.draw(ctx, video_area);
         if title_h > 0.0 {
             title_bar::draw(ctx, screen, &self.shared, &self.title);
@@ -562,10 +594,45 @@ impl EraApp {
                 }
                 library_page::Action::CancelRename => self.library_ui.close_rename(),
                 library_page::Action::AddSource => {
-                    self.shared.notify(
-                        "More sources are coming soon",
-                        Some("Jellyfin and other backends will live here.".to_string()),
-                    );
+                    self.library_ui.begin_source_add();
+                }
+                library_page::Action::EditSource(id) => {
+                    if let Some(source) = self.shared.sources.get(&id) {
+                        self.library_ui.begin_source_edit(&source);
+                    }
+                }
+                library_page::Action::RemoveSource(id) => {
+                    if let Some(source) = self.shared.sources.remove(&id) {
+                        self.shared.jellyfin.forget(&id);
+                        self.shared.notify("Source removed", Some(source.name));
+                    }
+                }
+                library_page::Action::RefreshSource(id) => {
+                    if let Some(source) = self.shared.sources.get(&id) {
+                        if source.is_jellyfin() {
+                            self.shared.jellyfin.refresh(&source);
+                        } else {
+                            self.shared.notify("Stream ready", Some(source.name));
+                        }
+                    }
+                }
+                library_page::Action::PlayCustom { source, title } => {
+                    self.shared.set_library_open(false);
+                    self.open_request(crate::playback::PlayRequest::custom(&source, &title));
+                }
+                library_page::Action::PlayJellyfin { source, item_id, title } => {
+                    self.shared.set_library_open(false);
+                    self.open_request(crate::playback::PlayRequest::jellyfin(
+                        &source, &item_id, &title,
+                    ));
+                }
+                library_page::Action::MarkJellyfinPlayed { source, item_id } => {
+                    self.shared.jellyfin.mark_played(&source, &item_id);
+                    self.shared.notify("Marked as played", None);
+                }
+                library_page::Action::MarkJellyfinUnplayed { source, item_id } => {
+                    self.shared.jellyfin.mark_unplayed(&source, &item_id);
+                    self.shared.notify("Marked as unplayed", None);
                 }
                 library_page::Action::RemoveSeries(id) => {
                     self.shared.library.remove_series(&id);

@@ -13,7 +13,7 @@ use crate::{updates, video};
 use media_playback_engine::{
     audio::CpalAudioOutputConfig,
     core::{MediaTime, StreamKind},
-    demuxer::{MediaSource, StreamSelection},
+    demuxer::StreamSelection,
     engine::{EngineBuilder, EngineRuntime, PipelineBackends, PlaybackState},
     events::{MediaInfo, PlaybackEvent},
     renderer::{LatestFrameRenderer, LatestFrameSlot},
@@ -76,17 +76,17 @@ pub fn build_engine() -> EngineWiring {
 /// Overlap the engine's orderly shutdown with the window and GPU teardown.
 /// Both the caption button and Alt+F4 can initiate this, but only once.
 pub fn begin_shutdown(shared: &Arc<Shared>) {
-    // Stop accepting file handoffs before the window disappears. The GPU
-    // driver can take hundreds of milliseconds to release a swapchain.
-    if let Some(watcher) = shared.watcher.lock().ok().and_then(|mut slot| slot.take()) {
-        watcher.stop();
-    }
     let hwnd = shared.hwnd();
     if hwnd != 0 {
         use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
         unsafe {
             let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
         }
+    }
+    // Join the listener after hiding so scheduler delays cannot hold
+    // the last frame on screen. Release the name before GPU teardown.
+    if let Some(watcher) = shared.watcher.lock().ok().and_then(|mut slot| slot.take()) {
+        watcher.stop();
     }
     if let Ok(mut task) = shared.shutdown.lock() && task.is_none() {
         let worker = shared.clone();
@@ -107,6 +107,7 @@ pub fn finish_shutdown(shared: &Shared) {
 
 /// Stops the engine when the window closes.
 pub fn shutdown(shared: &Shared) {
+    crate::playback::on_shutdown(shared);
     shared.sequence.stop();
     shared.library.flush();
     if let Ok(mut runtime) = shared.runtime.lock() {
@@ -127,54 +128,9 @@ pub fn spawn_background_pumps(shared: Arc<Shared>) {
 
 // ----- loading -----
 
-fn load_source(shared: &Shared, source: &str) -> Result<(), String> {
-    if source.trim().is_empty() {
-        return Err("Choose a media source first.".to_string());
-    }
-    let source_lower = source.to_ascii_lowercase();
-    if !source_lower.starts_with("http://") && !source_lower.starts_with("https://") {
-        if !Path::new(source).is_file() {
-            return Err(format!("Media file does not exist: {source}"));
-        }
-    }
-    // The mov demuxer opens HEIF containers, but this build cannot assemble a
-    // tiled HEIC image: the engine would render one 512x512 grid tile of the
-    // photo instead of the picture. Refuse it honestly instead.
-    if matches!(formats::extension(source).as_deref(), Some("heic") | Some("heif")) {
-        return Err(
-            "HEIC images are not supported by this build; convert the photo to JPG or PNG."
-                .to_string(),
-        );
-    }
-    shared.sequence.stop();
-    let runtime = shared.runtime.lock().map_err(|_| "Media engine state is unavailable.")?;
-    // Publish the source before the probe handler can inspect it, even if
-    // the demuxer finishes while the load command is returning.
-    let mut current = shared.source.lock().map_err(|_| "Media source is unavailable.")?;
-    runtime.load(MediaSource::new(source.to_owned()))
-        .map_err(|error| format!("Could not load the media source: {error}"))?;
-    if let Ok(mut probed) = shared.probed_source.lock() {
-        probed.clear();
-    }
-    // Install the provisional kind under the same lock as the source. A
-    // fast SourceInfo received during window initialization must win.
-    let kind = formats::classify(source, None);
-    if let Ok(mut provisional) = shared.kind.lock() {
-        *provisional = kind;
-    }
-    if kind == MediaKind::Audio {
-        shared.slot.take();
-        shared.video.clear(&|| shared.wake());
-    }
-    *current = source.to_owned();
-    Ok(())
-}
 
-/// Loads `source`, applies the saved playback settings, and starts playing.
-/// The probe of the new source lands later as a `SourceInfo` event, which
-/// announces the load, finalizes the media kind and applies remembered tracks.
 pub fn open_source(shared: &Arc<Shared>, source: &str) -> Result<(), String> {
-    open_when_ready(shared, source, None)
+    crate::playback::open_request(shared, crate::playback::PlayRequest::local(source), None)
 }
 
 /// Photon already starts at zero on load. Only reuse that position when
@@ -196,103 +152,32 @@ pub fn open_when_ready(
     source: &str,
     window: Option<std::sync::mpsc::Receiver<()>>,
 ) -> Result<(), String> {
-    if formats::extension(source).as_deref() == Some("exr") && Path::new(source).is_file() {
-        if let Some(ready) = window && ready.recv().is_err() {
-            return Ok(());
-        }
-        crate::sequence::open(shared, Path::new(source), false);
-        return Ok(());
-    }
-    let switch = shared.sequence.switching.lock().map_err(|_| "Cannot switch source")?;
-    let settings = shared.settings.get();
-    // Only an initial local file can have a window still waiting for graphics.
-    let prime = window.is_some() && Path::new(source).is_file();
-    shared.prime_on_probe.store(prime, Ordering::Release);
-    // Load failures — an unsupported format, a missing file — surface as a
-    // notification instead of the controller's error strip, so a bad file
-    // never reads as a broken player.
-    if let Err(error) = load_source(shared, source) {
-        shared.toast(
-            ToastIcon::Warning,
-            format!("Could not open {}", crate::library::file_name(source)),
-            Some(error),
-        );
-        return Ok(());
-    }
-    let startup = window.is_some();
-    if let Some(ready) = window && ready.recv().is_err() {
-        return Ok(());
-    }
-    let kind = shared.current_kind();
-    shared.wake();
-    {
-        let runtime = shared
-            .runtime
-            .lock()
-            .map_err(|_| "Media engine state is unavailable.".to_string())?;
-        runtime
-            .set_volume(settings.volume)
-            .map_err(|error| format!("Could not change volume: {error}"))?;
-        runtime
-            .set_muted(false)
-            .map_err(|error| format!("Could not change mute state: {error}"))?;
-        runtime
-            .play()
-            .map_err(|error| format!("Could not start playback: {error}"))?;
-        runtime
-            .set_playback_rate(settings.playback_speed)
-            .map_err(|error| format!("Could not change playback speed: {error}"))?;
-        // Never flush away a still image's only frame. Keep the usual
-        // seek for resume, source switches and incomplete startup probes.
-        if kind != MediaKind::Image {
-            let resume = shared.library.resume_seconds(source);
-            let keep_first_frame = startup
-                && resume.is_none()
-                && shared.probed_source.lock().is_ok_and(|path| *path == source)
-                && runtime.media_info().is_some_and(|info| starts_at_zero(&info, source));
-            if !keep_first_frame {
-                let seconds = resume.unwrap_or(0.0).max(0.0);
-                let target = MediaTime::from_micros((seconds * 1_000_000.0) as i64);
-                runtime.seek(target, true)
-                    .map_err(|error| format!("Could not seek: {error}"))?;
-            }
-            if let Some(resume) = resume {
-                shared.notify("Resumed", Some(crate::ui::format_time(resume)));
-            }
-        }
-    }
-    shared.set_error(None);
-    shared.wake();
-    // Playback is underway before we enumerate and sort adjacent files.
-    if let Ok(mut playlist) = shared.playlist.lock() && shared.current_source() == source {
-        playlist.focus(source);
-    }
-    shared.wake();
-    drop(switch);
-    Ok(())
+    crate::playback::open_request(shared, crate::playback::PlayRequest::local(source), window)
 }
-
 /// Opens the video `delta` places away in the folder playlist, off-thread.
 pub fn advance_playlist(shared: Arc<Shared>, delta: i64) {
     if shared.sequence.multiframe() && shared.sequence.send(Command::Step(delta)) {
         return;
     }
     std::thread::spawn(move || {
-        let target = shared
-            .playlist
-            .lock()
-            .ok()
-            .and_then(|playlist| playlist.neighbour(delta));
-        match target {
-            Some(path) => {
-                if let Err(error) = open_source(&shared, &path) {
+        match crate::playback::advance_request(&shared, delta) {
+            Some(request) => {
+                if let Err(error) = crate::playback::open_request(&shared, request, None) {
                     shared.set_error(Some(error));
                 }
             }
-            None => shared.notify(
-                if delta > 0 { "No next file" } else { "No previous file" },
-                None,
-            ),
+            None => {
+                let jellyfin = crate::playback::is_jellyfin(&shared);
+                shared.notify(
+                    match (jellyfin, delta > 0) {
+                        (true, true) => "No next episode",
+                        (true, false) => "No previous episode",
+                        (false, true) => "No next file",
+                        (false, false) => "No previous file",
+                    },
+                    None,
+                );
+            }
         }
     });
 }
@@ -317,11 +202,23 @@ pub fn toggle_playback(shared: &Shared) -> Result<(), String> {
         .runtime
         .lock()
         .map_err(|_| "Media engine state is unavailable.".to_string())?;
-    if runtime.playback_state() == PlaybackState::Playing {
+    let paused_at_end = runtime.playback_state() == PlaybackState::Paused
+        && runtime.media_info().and_then(|info| info.duration_micros)
+            .is_some_and(|end| end > 0 && runtime.position().as_micros() >= end);
+    if paused_at_end || shared.finished.load(Ordering::Acquire) {
+        rewind(shared, &runtime)
+    } else if runtime.playback_state() == PlaybackState::Playing {
         runtime.pause().map_err(|error| format!("Could not pause playback: {error}"))
     } else {
         runtime.play().map_err(|error| format!("Could not start playback: {error}"))
     }
+}
+
+fn rewind(shared: &Shared, runtime: &EngineRuntime) -> Result<(), String> {
+    runtime.seek(MediaTime::from_micros(0), true)
+        .map_err(|error| format!("Could not replay: {error}"))?;
+    shared.finished.store(false, Ordering::Release);
+    Ok(())
 }
 
 pub fn seek_media(shared: &Shared, seconds: f64) -> Result<(), String> {
@@ -334,6 +231,7 @@ pub fn seek_media(shared: &Shared, seconds: f64) -> Result<(), String> {
         .runtime
         .lock()
         .map_err(|_| "Media engine state is unavailable.".to_string())?;
+    shared.finished.store(false, Ordering::Release);
     runtime
         .seek(
             MediaTime::from_micros(micros),
@@ -369,6 +267,7 @@ pub fn seek_relative(shared: &Shared, delta_micros: i64, frames: Option<i64>) ->
             playing = false;
         }
     }
+    shared.finished.store(false, Ordering::Release);
     let mut target = runtime.position().as_micros() + delta;
     if let Some(duration) = info.duration_micros {
         target = target.min(duration);
@@ -813,7 +712,7 @@ pub fn sync_window_chrome(shared: &Shared) {
         let Ok(last) = LAST_CORNER_APPLY.lock() else {
             return;
         };
-        now - *last < 2_000
+        now.saturating_sub(*last) < 2_000
     };
     if unchanged && recently_applied {
         return;
@@ -992,7 +891,7 @@ pub fn media_file_dialog(title: &str) -> rfd::FileDialog {
 
 /// Opens the file picker and plays the picked file. The dialog runs on its
 /// own thread so the UI keeps drawing.
-pub fn pick_video(shared: Arc<Shared>) {
+pub fn pick_media(shared: Arc<Shared>) {
     std::thread::spawn(move || {
         if let Some(path) = media_file_dialog("Open media").pick_file() {
             let _ = open_source(&shared, &path.to_string_lossy());
@@ -1027,9 +926,10 @@ fn publish_kind(shared: &Shared, kind: MediaKind) {
 /// correct the UI when it differs. The first probe of each source also
 /// announces the load and applies remembered track choices.
 fn on_source_probed(shared: &Shared, info: &MediaInfo) {
-    // Match and publish under the same source lock as load_source.
+    // Match and publish under the same source lock as the loader. Remote
+    // event URIs are sanitized (no query), so compare against the session.
     let Ok(current) = shared.source.lock() else { return };
-    if *current != info.source_uri {
+    if !crate::playback::matches_current(shared, &info.source_uri) {
         // A newer load is already in flight; this probe is stale.
         return;
     }
@@ -1068,19 +968,25 @@ fn on_source_probed(shared: &Shared, info: &MediaInfo) {
             && shared.library.resume_seconds(&info.source_uri).is_none()
             && let Ok(runtime) = shared.runtime.lock()
             && runtime.playback_state() == PlaybackState::Loading
-            && shared.current_source() == info.source_uri
+            && crate::playback::matches_current(shared, &info.source_uri)
         {
             // The normal play command still works when no prime is available.
             let _ = runtime.prime_video();
         }
+        crate::playback::on_first_probe(shared);
+        let title = crate::playback::current_title(shared)
+            .unwrap_or_else(|| crate::library::file_name(&info.source_uri));
         shared.notify(
             match kind {
                 MediaKind::Video => "Video loaded",
                 MediaKind::Audio => "Audio loaded",
                 MediaKind::Image => "Image loaded",
             },
-            Some(crate::library::file_name(&info.source_uri)),
+            Some(title),
         );
+        // Track inference applies to every probed video source: saved
+        // profiles match by track signature, so Jellyfin items get the same
+        // audio/subtitle auto-selection as local files.
         if kind == MediaKind::Video {
             apply_inferred_tracks(shared, &info.source_uri);
         }
@@ -1102,9 +1008,14 @@ pub fn spawn_media_event_pump(shared: Arc<Shared>) {
             if shared.sequence.active() { continue; }
             match event {
                 PlaybackEvent::LoadFailed { source, message } => {
+                    if crate::playback::on_load_failed(&shared, &source) {
+                        continue;
+                    }
+                    let title = crate::playback::current_title(&shared)
+                        .unwrap_or_else(|| crate::library::file_name(&source));
                     shared.toast(
                         ToastIcon::Warning,
-                        format!("Could not open {}", crate::library::file_name(&source)),
+                        format!("Could not open {title}"),
                         Some(message),
                     );
                     // The demuxer never opened the file, so the player still
@@ -1112,12 +1023,7 @@ pub fn spawn_media_event_pump(shared: Arc<Shared>) {
                     // `open_source` announced for the failed file would now
                     // describe nothing on screen. Restore the kind of the
                     // last source that actually probed.
-                    if shared
-                        .source
-                        .lock()
-                        .map(|current| *current == source)
-                        .unwrap_or(false)
-                    {
+                    if crate::playback::matches_current(&shared, &source) {
                         let kind = shared
                             .last_probed_kind
                             .lock()
@@ -1134,10 +1040,17 @@ pub fn spawn_media_event_pump(shared: Arc<Shared>) {
                     if to == PlaybackState::Seeking || to == PlaybackState::Loading {
                         shared.demux_eof.store(false, Ordering::Release);
                     }
+                    // A flush leaves the user's transport intent unchanged.
+                    if to == PlaybackState::Seeking {
+                        continue;
+                    }
                     let playing = to == PlaybackState::Playing;
                     shared.playing.store(playing, Ordering::Release);
                     if playing {
                         shared.set_error(None);
+                    }
+                    if playing || to == PlaybackState::Paused {
+                        crate::playback::on_state_changed(&shared, playing);
                     }
                     shared.wake();
                 }
@@ -1146,6 +1059,9 @@ pub fn spawn_media_event_pump(shared: Arc<Shared>) {
                     // keeps playing, so the time pump pauses once the clock
                     // stops.
                     shared.demux_eof.store(true, Ordering::Release);
+                }
+                PlaybackEvent::Buffering { buffering } => {
+                    shared.buffering.store(buffering, Ordering::Release);
                 }
                 _ => {}
             }
@@ -1157,28 +1073,37 @@ fn spawn_time_pump(shared: Arc<Shared>) {
     std::thread::spawn(move || {
         let mut last_position = -1.0_f64;
         let mut still_ticks = 0;
+        let mut delay = Duration::from_millis(250);
+        let mut buffering_ticks = 0;
         loop {
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(delay);
+            delay = Duration::from_millis(250);
             if shared.sequence.active() { continue; }
+            let mut advance_from = None;
             let mut finished = false;
+            let mut finished_position = 0.0;
             let time_changed = {
                 // A seek holds the lock while it flushes; skip that tick.
                 let Ok(runtime) = shared.runtime.try_lock() else {
                     continue;
                 };
                 // Until the fresh probe lands, `media_info` still describes
-                // the previous file — its duration must not flash on the new
-                // source's timeline.
-                let current = shared.current_source();
+                // the previous file � its duration must not flash on the new
+                // source's timeline. Remote event URIs are sanitized.
+                let current = crate::playback::current_event_uri(&shared);
                 let probe = runtime.media_info().filter(|info| info.source_uri == current);
                 let time = probe.as_ref().map(|info| PlayerTime {
                     position: runtime.position().as_micros() as f64 / 1_000_000.0,
                     duration: info.duration_micros.unwrap_or(0) as f64 / 1_000_000.0,
                 });
-                // Registered library videos keep their resume position in the
-                // central store; everything else is ignored there.
-                if let (Some(info), Some(time)) = (probe.as_ref(), time.as_ref()) {
-                    shared.library.record_progress(&info.source_uri, time.position, time.duration);
+                // Local library progress, or throttled Jellyfin progress.
+                if let Some(time) = time.as_ref() {
+                    crate::playback::on_time_tick(
+                        &shared,
+                        time.position,
+                        time.duration,
+                        runtime.playback_state() == PlaybackState::Playing,
+                    );
                 }
                 // After demuxer EOF, a clock that stops advancing means
                 // playback has drained to the end.
@@ -1189,14 +1114,33 @@ fn spawn_time_pump(shared: Arc<Shared>) {
                         still_ticks = 0;
                     }
                     last_position = time.position;
+                    if time.duration > time.position && time.duration - time.position < 1.0
+                        && runtime.playback_state() == PlaybackState::Playing
+                    {
+                        let speed = shared.settings.get().playback_speed.clamp(0.25, 4.0);
+                        let remaining = (time.duration - time.position) / f64::from(speed);
+                        delay = Duration::from_secs_f64(remaining.clamp(0.008, 0.25));
+                    }
                     if shared.demux_eof.load(Ordering::Acquire)
                         && (still_ticks >= 3
                             || (time.duration > 0.0 && time.position >= time.duration))
-                        && runtime.playback_state() != PlaybackState::Paused
+                        && runtime.playback_state() == PlaybackState::Playing
+                        && shared.current_kind() != MediaKind::Image
                     {
                         shared.demux_eof.store(false, Ordering::Release);
+                        still_ticks = 0;
+                        if shared.looping.load(Ordering::Acquire) {
+                            match rewind(&shared, &runtime) {
+                                Ok(()) => continue,
+                                Err(error) => shared.set_error(Some(error)),
+                            }
+                        } else if shared.settings.get().autoplay {
+                            advance_from = Some(current);
+                        }
+                        shared.finished.store(true, Ordering::Release);
                         let _ = runtime.pause();
                         finished = true;
+                        finished_position = time.position;
                     }
                 }
                 // Publish before releasing the runtime lock. Otherwise a
@@ -1211,11 +1155,42 @@ fn spawn_time_pump(shared: Arc<Shared>) {
                     false
                 }
             };
-            if finished
-                && shared.settings.get().autoplay
-                && shared.current_kind() != MediaKind::Image
-            {
-                advance_playlist(shared.clone(), 1);
+            if shared.buffering.load(Ordering::Acquire) && !finished {
+                buffering_ticks += 1;
+                // 11 seconds of a stalled remote stream: move to the next
+                // server-provided candidate (for example HLS after direct).
+                if buffering_ticks >= 44 {
+                    buffering_ticks = 0;
+                    shared.buffering.store(false, Ordering::Release);
+                    crate::playback::fallback_on_stall(&shared);
+                }
+            } else {
+                buffering_ticks = 0;
+            }
+            if finished {
+                crate::playback::on_finished(&shared, finished_position);
+                if shared.settings.get().autoplay
+                    && shared.current_kind() != MediaKind::Image
+                    && !crate::playback::is_custom(&shared)
+                {
+                    // Automatic advance is silent at the end of the folder.
+                    // Only an explicit Next command should report a missing
+                    // neighbour. Jellyfin queues keep their episode notices.
+                    let next = advance_from.as_ref().and_then(|_| {
+                        shared.playlist.lock().ok()?.neighbour(1)
+                    });
+                    if let (Some(source), Some(next)) = (advance_from, next)
+                        && shared.finished.load(Ordering::Acquire)
+                        && shared.current_source() == source
+                        && !shared.looping.load(Ordering::Acquire)
+                    {
+                        if let Err(error) = open_source(&shared, &next) {
+                            shared.set_error(Some(error));
+                        }
+                    } else if crate::playback::is_jellyfin(&shared) {
+                        advance_playlist(shared.clone(), 1);
+                    }
+                }
             }
             if time_changed {
                 shared.wake();
@@ -1223,7 +1198,6 @@ fn spawn_time_pump(shared: Arc<Shared>) {
         }
     });
 }
-
 /// Mirrors the engine's active subtitle cue into shared state on change.
 fn spawn_subtitle_pump(shared: Arc<Shared>) {
     std::thread::spawn(move || {
@@ -1280,6 +1254,12 @@ fn spawn_preview_worker(shared: Arc<Shared>) {
     std::thread::spawn(move || {
         let mut thumbnailer: Option<(String, crate::thumbnail::Thumbnailer)> = None;
         while let Some((source, seconds)) = shared.preview.wait_for_request() {
+            // Remote streams carry transport options/auth that the local
+            // thumbnailer cannot reproduce; scrub previews stay local-only.
+            if !Path::new(&source).is_file() {
+                thumbnailer = None;
+                continue;
+            }
             let stale = thumbnailer
                 .as_ref()
                 .map(|(cached, _)| cached != &source)
@@ -1306,4 +1286,82 @@ fn spawn_preview_worker(shared: Arc<Shared>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn wait_until(condition: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !condition() {
+            assert!(start.elapsed() < Duration::from_secs(5), "Transport timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    #[ignore = "Requires ERA_BENCH_VIDEO and FFmpeg"]
+    fn autoplay_stops_at_the_last_file_and_replay_stays_there() {
+        let fixture = std::env::var("ERA_BENCH_VIDEO").unwrap();
+        let folder = std::env::temp_dir().join(format!("era-playlist-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let first = folder.join("episode1.mp4");
+        let second = folder.join("episode2.mp4");
+        std::fs::copy(&fixture, &first).unwrap();
+        std::fs::copy(&fixture, &second).unwrap();
+        let shared = Arc::new(Shared::new(None));
+        spawn_media_event_pump(shared.clone());
+        spawn_time_pump(shared.clone());
+        video::spawn_convert_thread(shared.clone());
+        open_source(&shared, first.to_str().unwrap()).unwrap();
+        wait_until(|| shared.time.lock().unwrap().duration > 1.0);
+        let end = shared.time.lock().unwrap().duration;
+        seek_media(&shared, end - 0.35).unwrap();
+        wait_until(|| shared.current_source() == second.to_string_lossy()
+            && shared.playing.load(Ordering::Acquire));
+        seek_media(&shared, end - 0.35).unwrap();
+        wait_until(|| shared.finished.load(Ordering::Acquire));
+        assert!(shared.take_toasts().iter().all(|toast| toast.title != "No next file"));
+        toggle_playback(&shared).unwrap();
+        wait_until(|| shared.runtime.lock().unwrap().position().as_micros() < 1_000_000);
+        assert_eq!(shared.current_source(), second.to_string_lossy());
+        shutdown(&shared);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Requires ERA_BENCH_VIDEO and FFmpeg"]
+    fn loop_overrides_autoplay_then_play_rewinds() {
+        let source = std::env::var("ERA_BENCH_VIDEO").unwrap();
+        let shared = Arc::new(Shared::new(None));
+        assert!(shared.settings.get().autoplay);
+        assert!(!shared.looping.load(Ordering::Acquire));
+        spawn_media_event_pump(shared.clone());
+        spawn_time_pump(shared.clone());
+        video::spawn_convert_thread(shared.clone());
+        open_source(&shared, &source).unwrap();
+        wait_until(|| shared.time.lock().unwrap().duration > 1.0);
+        let end = shared.time.lock().unwrap().duration;
+        let position = || shared.runtime.lock().unwrap().position().as_micros();
+        shared.looping.store(true, Ordering::Release);
+        seek_media(&shared, end - 0.4).unwrap();
+        wait_until(|| position() < 1_000_000);
+        assert_eq!(shared.current_source(), source);
+        assert!(shared.playing.load(Ordering::Acquire));
+        shared.looping.store(false, Ordering::Release);
+        set_autoplay(&shared, false);
+        seek_media(&shared, end - 0.4).unwrap();
+        wait_until(|| shared.finished.load(Ordering::Acquire));
+        toggle_playback(&shared).unwrap();
+        wait_until(|| position() < 1_000_000 && shared.playing.load(Ordering::Acquire));
+        assert_eq!(shared.current_source(), source);
+        toggle_playback(&shared).unwrap();
+        seek_media(&shared, end).unwrap();
+        toggle_playback(&shared).unwrap();
+        wait_until(|| position() < 1_000_000 && shared.playing.load(Ordering::Acquire));
+        assert_eq!(shared.current_source(), source);
+        shutdown(&shared);
+    }
 }

@@ -82,11 +82,13 @@ impl Sequences {
             }
         }
         group(ui, "Playback", |ui| {
-            if let Some(open) = open {
-                SettingsRow::new("Numbered images").show(ui, |ui| {
-                    if ui.add(Button::new("Open sequence…").small()).clicked() {
-                        Player::pick(shared);
-                        *open = false;
+            if shared.sequence.multiframe() {
+                SettingsRow::new("Image sequence").show(ui, |ui| {
+                    if ui.add(Button::new("View selected image only").small()).clicked() {
+                        Player::show_selected(shared);
+                        if let Some(open) = open {
+                            *open = false;
+                        }
                     }
                 });
                 ui.separator();

@@ -36,8 +36,54 @@ pub fn settings_menu(ctx: &mut Context, shared: &Arc<Shared>, anchor: Rect, open
                         }
                     });
                 });
+                // A Jellyfin session carries its own queue — the episodes of
+                // the series autoplay walks — so it takes the panel's place
+                // while one is playing.
+                let jellyfin_queue = crate::playback::session_snapshot(shared).and_then(|session| {
+                    match session.origin {
+                        crate::playback::PlayOrigin::Jellyfin { source_id, .. }
+                            if !session.queue.is_empty() =>
+                        {
+                            Some((source_id, session.queue, session.queue_index))
+                        }
+                        _ => None,
+                    }
+                });
                 let playlist = shared.playlist.lock().map(|p| p.view()).unwrap_or_default();
-                if playlist.items.is_empty() {
+                if let Some((source_id, queue, current)) = jellyfin_queue {
+                    ScrollArea::new().id("quick-playlist").height(148.0).show(ui, |ui| {
+                        let style = TextStyle::new(12.0).weight(Weight::Medium);
+                        for (index, item) in queue.iter().enumerate() {
+                            let selected = Some(index) == current;
+                            let name = if selected {
+                                format!("▸ {}", item.title)
+                            } else {
+                                item.title.clone()
+                            };
+                            let name =
+                                crate::ui::ellipsize(ui.ctx, &name, &style, ui.available_width() - 26.0);
+                            if ui
+                                .add(rust_glass::widgets::button::Button::new(&name).small().plain())
+                                .clicked()
+                            {
+                                let worker = shared.clone();
+                                let item_id = item.item_id.clone();
+                                let title = item.title.clone();
+                                let source_id = source_id.clone();
+                                std::thread::spawn(move || {
+                                    let _ = crate::playback::open_request(
+                                        &worker,
+                                        crate::playback::PlayRequest::jellyfin(
+                                            &source_id, &item_id, &title,
+                                        ),
+                                        None,
+                                    );
+                                });
+                                ui.ctx.set_popup(quick_settings_id(), false);
+                            }
+                        }
+                    });
+                } else if playlist.items.is_empty() {
                     ui.secondary("Nothing queued yet");
                 } else {
                     ScrollArea::new().id("quick-playlist").height(148.0).show(ui, |ui| {
@@ -126,7 +172,9 @@ pub fn language_menu(ctx: &mut Context, shared: &Arc<Shared>, anchor: Rect) {
                     let index = track.index;
                     let worker = shared.clone();
                     std::thread::spawn(move || {
-                        let _ = player::select_audio_track(&worker, index);
+                        if let Err(error) = player::select_audio_track(&worker, index) {
+                            worker.set_error(Some(error));
+                        }
                     });
                 }
             }
@@ -148,7 +196,9 @@ pub fn language_menu(ctx: &mut Context, shared: &Arc<Shared>, anchor: Rect) {
                     let index = track.index;
                     let worker = shared.clone();
                     std::thread::spawn(move || {
-                        let _ = player::select_subtitle_track(&worker, index);
+                        if let Err(error) = player::select_subtitle_track(&worker, index) {
+                            worker.set_error(Some(error));
+                        }
                     });
                 }
             }

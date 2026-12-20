@@ -63,7 +63,7 @@ pub fn draw(ctx: &mut Context, area: Rect, shared: &Arc<Shared>) {
     ui.in_rect("actions", actions, |ui| {
         ui.horizontal_right(|ui| {
             if ui.add(Button::new("Open media").prominent()).clicked() {
-                player::pick_video(shared.clone());
+                player::pick_media(shared.clone());
             }
         });
     });

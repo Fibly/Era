@@ -5,12 +5,16 @@ use crate::state::{VideoInbox, VideoUpdate};
 use rust_glass::paint::Painter;
 use rust_glass::prelude::*;
 
+mod zoom;
+use zoom::Zoom;
+
 /// Texture state for the newest video frame.
 #[derive(Default)]
 pub struct VideoLayer {
     image: Option<ImageId>,
     /// Texture size in pixels; decides the letterboxed draw rect.
     size: Vec2,
+    pub zoom: Zoom,
 }
 
 impl VideoLayer {
@@ -54,23 +58,27 @@ impl VideoLayer {
         self.image.is_some()
     }
 
-    /// Draws the picture letterboxed into `area` and returns the rectangle
-    /// it actually covers (for subtitle alignment).
-    pub fn draw(&self, painter: &mut Painter, area: Rect) -> Rect {
-        let Some(image) = self.image else {
+    /// The fitted frame also anchors subtitles while the picture is cropped.
+    pub fn fit(&self, area: Rect) -> Rect {
+        if self.image.is_none() {
             return Rect::NOTHING;
-        };
+        }
         let texture_ratio = self.size.x / self.size.y.max(1.0);
         let area_ratio = area.width() / area.height().max(1.0);
-        let fit = if texture_ratio > area_ratio {
+        if texture_ratio > area_ratio {
             let h = area.width() / texture_ratio;
             Rect::from_center_size(area.center(), vec2(area.width(), h))
         } else {
             let w = area.height() * texture_ratio;
             Rect::from_center_size(area.center(), vec2(w, area.height()))
-        };
-        painter.image(fit, 0.0, image, rect(0.0, 0.0, 1.0, 1.0), Color::WHITE);
-        fit
+        }
+    }
+
+    pub fn draw(&mut self, painter: &mut Painter, area: Rect, fit: Rect) {
+        if let Some(image) = self.image && fit.is_positive() {
+            let (destination, uv) = self.zoom.crop(fit, area);
+            painter.image(destination, 0.0, image, uv, Color::WHITE);
+        }
     }
 }
 

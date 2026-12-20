@@ -40,6 +40,7 @@ pub enum Command {
 struct Session {
     id: u64,
     count: usize,
+    selected: PathBuf,
     tx: mpsc::Sender<Command>,
 }
 
@@ -117,22 +118,15 @@ impl Player {
         }
     }
 
-    pub fn pick(shared: &Arc<Shared>) {
+    pub fn show_selected(shared: &Arc<Shared>) {
+        let (selected, id) = {
+            let Ok(current) = shared.sequence.current.lock() else { return };
+            let Some(session) = current.as_ref() else { return };
+            let id = shared.sequence.request.fetch_add(1, Ordering::AcqRel) + 1;
+            (session.selected.clone(), id)
+        };
         let shared = shared.clone();
-        std::thread::spawn(move || {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_title("Choose one frame of an image sequence")
-                .add_filter(
-                    "Image sequence",
-                    &[
-                        "exr", "png", "jpg", "jpeg", "tif", "tiff", "bmp", "tga", "webp",
-                    ],
-                )
-                .pick_file()
-            {
-                open(&shared, &path, true);
-            }
-        });
+        std::thread::spawn(move || open(&shared, &selected, vec![selected.clone()], id));
     }
 }
 
@@ -177,9 +171,23 @@ fn discover(path: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(frames.into_iter().map(|(_, path)| path).collect())
 }
 
-pub fn open(shared: &Arc<Shared>, path: &Path, numbered: bool) {
+/// Only local stills with frame numbers need directory enumeration.
+/// Keep unnumbered EXR files on the color-managed path as well.
+pub fn detect(shared: &Shared, path: &Path) -> Option<(u64, Vec<PathBuf>)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "exr" | "png" | "jpg" | "jpeg" | "tif" | "tiff" | "bmp" | "tga" | "webp")
+        || (ext != "exr" && pattern(path).is_none())
+        || !path.is_file()
+    {
+        return None;
+    }
     let id = shared.sequence.request.fetch_add(1, Ordering::AcqRel) + 1;
-    let result = start(shared, path, numbered, id);
+    let frames = discover(path).unwrap_or_else(|_| vec![path.to_owned()]);
+    Some((id, frames))
+}
+
+pub fn open(shared: &Arc<Shared>, path: &Path, frames: Vec<PathBuf>, id: u64) {
+    let result = start(shared, path, frames, id);
     if let Err(error) = result
         && shared.sequence.request.load(Ordering::Acquire) == id
     {
@@ -196,12 +204,10 @@ fn processor(settings: &Settings) -> Result<Option<ocio::CpuProcessor>, String> 
         .map_err(|e| format!("Check Image Sequences → OpenColorIO. {e}"))
 }
 
-fn start(shared: &Arc<Shared>, path: &Path, numbered: bool, id: u64) -> Result<(), String> {
-    let paths = if numbered {
-        discover(path)?
-    } else {
-        vec![path.to_owned()]
-    };
+fn start(shared: &Arc<Shared>, path: &Path, paths: Vec<PathBuf>, id: u64) -> Result<(), String> {
+    if shared.sequence.generation() != id {
+        return Ok(());
+    }
     let mut settings = shared.settings.get().sequence;
     let detected = metadata::detect(&paths[0]);
     if let Some(rate) = &detected {
@@ -227,6 +233,7 @@ fn start(shared: &Arc<Shared>, path: &Path, numbered: bool, id: u64) -> Result<(
         *current = Some(Session {
             id,
             count: paths.len(),
+            selected: path.to_owned(),
             tx,
         });
         if let Ok(mut rate) = shared.sequence.rate.lock() {
@@ -395,7 +402,9 @@ impl Playback {
                     }
                 }
             }
-            if self.playing && !redraw && self.index + 1 == self.paths.len() {
+            if self.playing && !redraw && self.index + 1 == self.paths.len()
+                && !shared.looping.load(Ordering::Acquire)
+            {
                 self.playing = false;
                 changed = true;
             }
@@ -412,7 +421,7 @@ impl Playback {
                 received = Some(command);
                 continue;
             }
-            let next = if redraw { self.index } else { self.index + 1 };
+            let next = if redraw { self.index } else { (self.index + 1) % self.paths.len() };
             if !matches!(pending, Some((index, _)) if index == next) {
                 drop(pending.take());
                 let frame = color::decode_reusing(
@@ -495,6 +504,7 @@ mod tests {
         *player.current.lock().unwrap() = Some(Session {
             id: 1,
             count: 2,
+            selected: Default::default(),
             tx,
         });
         assert!(player.multiframe());
@@ -546,6 +556,7 @@ mod tests {
         *shared.sequence.current.lock().unwrap() = Some(Session {
             id: 1,
             count: 3,
+            selected: Default::default(),
             tx,
         });
         let worker = shared.clone();
@@ -561,6 +572,28 @@ mod tests {
         assert!(shared.toasts.lock().unwrap().is_empty());
         crate::player::shutdown(&shared);
         std::fs::remove_file(target).unwrap();
+    }
+
+    #[test]
+    fn opening_a_middle_frame_can_return_to_that_exact_image() {
+        let shared = Arc::new(Shared::new(None));
+        let folder = std::env::temp_dir().join(format!("era-auto-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for n in [1, 2, 3] {
+            image::RgbaImage::new(4, 4).save(folder.join(format!("shot.{n}.png"))).unwrap();
+        }
+        let selected = folder.join("shot.2.png");
+        crate::player::open_source(&shared, selected.to_str().unwrap()).unwrap();
+        assert!(shared.sequence.multiframe());
+        Player::show_selected(&shared);
+        let start = Instant::now();
+        while shared.sequence.multiframe() || shared.current_source() != selected.to_string_lossy() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!shared.playing.load(Ordering::Acquire));
+        crate::player::shutdown(&shared);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
