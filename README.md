@@ -22,7 +22,10 @@ seeking, and live-tunable glass appearance.
   maximize/restore, and close; aspect-ratio-locked resize drags; and
   automatic window fitting when a video loads.
 - **Folder playlists** — opening a video builds a playlist from its folder.
-  Autoplay continues to the next file, and `N` / `P` jump between videos.
+  Autoplay advances when another file is available. Play or Space replays
+  a finished file. Loop repeats the current video, audio or sequence until
+  disabled or Era closes. It overrides Autoplay without changing the saved
+  preference. Use `N` / `P` to jump between videos.
 - **Audio and subtitle tracks** — switch streams from the quick menu or
   settings. Era remembers your choices per series and re-applies them to
   similar videos, with a one-click "forget" action.

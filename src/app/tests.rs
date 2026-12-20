@@ -239,6 +239,34 @@ fn measure_probed_start() {
 
 #[test]
 #[ignore = "Requires a graphics adapter and a Windows desktop"]
+fn loop_button_preserves_the_saved_autoplay_preference() {
+    for (width, height) in [(760, 520), (1280, 800)] {
+        let shared = Arc::new(Shared::new(None));
+        *shared.source.lock().unwrap() = "clip.mp4".into();
+        let mut app = EraApp::new(shared.clone());
+        let mut head = Headless::new(width, height, 1.0).unwrap();
+        let x = ((width as f32 - pill::MAX_WIDTH) * 0.5).max(pill::GUTTER) + 164.0;
+        let position = vec2(x, height as f32 - 50.0);
+        head.step(&mut app, 0.016, &[Event::PointerMoved(position)]);
+        head.settle(&mut app, 0.5);
+        for enabled in [true, false] {
+            for event in [Event::PointerDown, Event::PointerUp] {
+                head.step(&mut app, 0.016, &[event]);
+            }
+            head.settle(&mut app, 0.2);
+            assert_eq!(shared.looping.load(Ordering::Acquire), enabled);
+            assert!(shared.settings.get().autoplay);
+            if enabled && let Ok(dir) = std::env::var("ERA_TEST_CAPTURE") {
+                let path = std::path::Path::new(&dir).join(format!("loop-{width}.rgba"));
+                std::fs::write(path, head.pixels()).unwrap();
+            }
+        }
+        player::shutdown(&shared);
+    }
+}
+
+#[test]
+#[ignore = "Requires a graphics adapter and a Windows desktop"]
 fn hiding_controls_cannot_wake_themselves_under_a_parked_pointer() {
     for (width, height) in [(760, 520), (1280, 800)] {
         let shared = Arc::new(Shared::new(None));

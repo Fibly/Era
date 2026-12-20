@@ -598,6 +598,8 @@ fn load_candidate(
     runtime
         .load(media)
         .map_err(|error| format!("Could not load the media source: {error}"))?;
+    shared.finished.store(false, Ordering::Release);
+    shared.demux_eof.store(false, Ordering::Release);
     if let Ok(mut probed) = shared.probed_source.lock() {
         probed.clear();
     }

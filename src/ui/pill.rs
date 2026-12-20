@@ -263,6 +263,22 @@ fn media_controls(
             }
         });
 
+        if !sequence || multiframe {
+            let looping = shared.looping.load(Ordering::Acquire);
+            let accent = ui.ctx.theme.accent;
+            let label = if looping { "Disable loop" } else { "Loop current file" };
+            let response = ghost_button::show_custom(ui, label, 36.0, |p, center, color| {
+                super::icons::repeat(p, center, if looping { accent } else { color });
+            });
+            if response.hovered {
+                rust_glass::widgets::popup::tooltip(ui.ctx, response.id, response.rect, label);
+            }
+            if response.clicked() {
+                shared.looping.store(!looping, Ordering::Release);
+                shared.wake();
+            }
+        }
+
         // Everything after the timeline — trailing timestamp, volume, tracks,
         // settings and fullscreen — is one measured cluster, so the timeline
         // spans exactly the rest and nothing overflows the padding, even

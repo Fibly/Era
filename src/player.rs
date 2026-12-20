@@ -129,6 +129,7 @@ pub fn spawn_background_pumps(shared: Arc<Shared>) {
 
 // ----- loading -----
 
+
 pub fn open_source(shared: &Arc<Shared>, source: &str) -> Result<(), String> {
     crate::playback::open_request(shared, crate::playback::PlayRequest::local(source), None)
 }
@@ -202,11 +203,23 @@ pub fn toggle_playback(shared: &Shared) -> Result<(), String> {
         .runtime
         .lock()
         .map_err(|_| "Media engine state is unavailable.".to_string())?;
-    if runtime.playback_state() == PlaybackState::Playing {
+    let paused_at_end = runtime.playback_state() == PlaybackState::Paused
+        && runtime.media_info().and_then(|info| info.duration_micros)
+            .is_some_and(|end| end > 0 && runtime.position().as_micros() >= end);
+    if paused_at_end || shared.finished.load(Ordering::Acquire) {
+        rewind(shared, &runtime)
+    } else if runtime.playback_state() == PlaybackState::Playing {
         runtime.pause().map_err(|error| format!("Could not pause playback: {error}"))
     } else {
         runtime.play().map_err(|error| format!("Could not start playback: {error}"))
     }
+}
+
+fn rewind(shared: &Shared, runtime: &EngineRuntime) -> Result<(), String> {
+    runtime.seek(MediaTime::from_micros(0), true)
+        .map_err(|error| format!("Could not replay: {error}"))?;
+    shared.finished.store(false, Ordering::Release);
+    Ok(())
 }
 
 pub fn seek_media(shared: &Shared, seconds: f64) -> Result<(), String> {
@@ -219,6 +232,7 @@ pub fn seek_media(shared: &Shared, seconds: f64) -> Result<(), String> {
         .runtime
         .lock()
         .map_err(|_| "Media engine state is unavailable.".to_string())?;
+    shared.finished.store(false, Ordering::Release);
     runtime
         .seek(
             MediaTime::from_micros(micros),
@@ -254,6 +268,7 @@ pub fn seek_relative(shared: &Shared, delta_micros: i64, frames: Option<i64>) ->
             playing = false;
         }
     }
+    shared.finished.store(false, Ordering::Release);
     let mut target = runtime.position().as_micros() + delta;
     if let Some(duration) = info.duration_micros {
         target = target.min(duration);
@@ -1026,6 +1041,10 @@ pub fn spawn_media_event_pump(shared: Arc<Shared>) {
                     if to == PlaybackState::Seeking || to == PlaybackState::Loading {
                         shared.demux_eof.store(false, Ordering::Release);
                     }
+                    // A flush leaves the user's transport intent unchanged.
+                    if to == PlaybackState::Seeking {
+                        continue;
+                    }
                     let playing = to == PlaybackState::Playing;
                     shared.playing.store(playing, Ordering::Release);
                     if playing {
@@ -1055,10 +1074,13 @@ fn spawn_time_pump(shared: Arc<Shared>) {
     std::thread::spawn(move || {
         let mut last_position = -1.0_f64;
         let mut still_ticks = 0;
+        let mut delay = Duration::from_millis(250);
         let mut buffering_ticks = 0;
         loop {
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(delay);
+            delay = Duration::from_millis(250);
             if shared.sequence.active() { continue; }
+            let mut advance_from = None;
             let mut finished = false;
             let mut finished_position = 0.0;
             let time_changed = {
@@ -1093,12 +1115,30 @@ fn spawn_time_pump(shared: Arc<Shared>) {
                         still_ticks = 0;
                     }
                     last_position = time.position;
+                    if time.duration > time.position && time.duration - time.position < 1.0
+                        && runtime.playback_state() == PlaybackState::Playing
+                    {
+                        let speed = shared.settings.get().playback_speed.clamp(0.25, 4.0);
+                        let remaining = (time.duration - time.position) / f64::from(speed);
+                        delay = Duration::from_secs_f64(remaining.clamp(0.008, 0.25));
+                    }
                     if shared.demux_eof.load(Ordering::Acquire)
                         && (still_ticks >= 3
                             || (time.duration > 0.0 && time.position >= time.duration))
-                        && runtime.playback_state() != PlaybackState::Paused
+                        && runtime.playback_state() == PlaybackState::Playing
+                        && shared.current_kind() != MediaKind::Image
                     {
                         shared.demux_eof.store(false, Ordering::Release);
+                        still_ticks = 0;
+                        if shared.looping.load(Ordering::Acquire) {
+                            match rewind(&shared, &runtime) {
+                                Ok(()) => continue,
+                                Err(error) => shared.set_error(Some(error)),
+                            }
+                        } else if shared.settings.get().autoplay {
+                            advance_from = Some(current);
+                        }
+                        shared.finished.store(true, Ordering::Release);
                         let _ = runtime.pause();
                         finished = true;
                         finished_position = time.position;
@@ -1134,7 +1174,23 @@ fn spawn_time_pump(shared: Arc<Shared>) {
                     && shared.current_kind() != MediaKind::Image
                     && !crate::playback::is_custom(&shared)
                 {
-                    advance_playlist(shared.clone(), 1);
+                    // Automatic advance is silent at the end of the folder.
+                    // Only an explicit Next command should report a missing
+                    // neighbour. Jellyfin queues keep their episode notices.
+                    let next = advance_from.as_ref().and_then(|_| {
+                        shared.playlist.lock().ok()?.neighbour(1)
+                    });
+                    if let (Some(source), Some(next)) = (advance_from, next)
+                        && shared.finished.load(Ordering::Acquire)
+                        && shared.current_source() == source
+                        && !shared.looping.load(Ordering::Acquire)
+                    {
+                        if let Err(error) = open_source(&shared, &next) {
+                            shared.set_error(Some(error));
+                        }
+                    } else if crate::playback::is_jellyfin(&shared) {
+                        advance_playlist(shared.clone(), 1);
+                    }
                 }
             }
             if time_changed {
@@ -1231,4 +1287,82 @@ fn spawn_preview_worker(shared: Arc<Shared>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod transport_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn wait_until(condition: impl Fn() -> bool) {
+        let start = Instant::now();
+        while !condition() {
+            assert!(start.elapsed() < Duration::from_secs(5), "Transport timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    #[ignore = "Requires ERA_BENCH_VIDEO and FFmpeg"]
+    fn autoplay_stops_at_the_last_file_and_replay_stays_there() {
+        let fixture = std::env::var("ERA_BENCH_VIDEO").unwrap();
+        let folder = std::env::temp_dir().join(format!("era-playlist-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let first = folder.join("episode1.mp4");
+        let second = folder.join("episode2.mp4");
+        std::fs::copy(&fixture, &first).unwrap();
+        std::fs::copy(&fixture, &second).unwrap();
+        let shared = Arc::new(Shared::new(None));
+        spawn_media_event_pump(shared.clone());
+        spawn_time_pump(shared.clone());
+        video::spawn_convert_thread(shared.clone());
+        open_source(&shared, first.to_str().unwrap()).unwrap();
+        wait_until(|| shared.time.lock().unwrap().duration > 1.0);
+        let end = shared.time.lock().unwrap().duration;
+        seek_media(&shared, end - 0.35).unwrap();
+        wait_until(|| shared.current_source() == second.to_string_lossy()
+            && shared.playing.load(Ordering::Acquire));
+        seek_media(&shared, end - 0.35).unwrap();
+        wait_until(|| shared.finished.load(Ordering::Acquire));
+        assert!(shared.take_toasts().iter().all(|toast| toast.title != "No next file"));
+        toggle_playback(&shared).unwrap();
+        wait_until(|| shared.runtime.lock().unwrap().position().as_micros() < 1_000_000);
+        assert_eq!(shared.current_source(), second.to_string_lossy());
+        shutdown(&shared);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Requires ERA_BENCH_VIDEO and FFmpeg"]
+    fn loop_overrides_autoplay_then_play_rewinds() {
+        let source = std::env::var("ERA_BENCH_VIDEO").unwrap();
+        let shared = Arc::new(Shared::new(None));
+        assert!(shared.settings.get().autoplay);
+        assert!(!shared.looping.load(Ordering::Acquire));
+        spawn_media_event_pump(shared.clone());
+        spawn_time_pump(shared.clone());
+        video::spawn_convert_thread(shared.clone());
+        open_source(&shared, &source).unwrap();
+        wait_until(|| shared.time.lock().unwrap().duration > 1.0);
+        let end = shared.time.lock().unwrap().duration;
+        let position = || shared.runtime.lock().unwrap().position().as_micros();
+        shared.looping.store(true, Ordering::Release);
+        seek_media(&shared, end - 0.4).unwrap();
+        wait_until(|| position() < 1_000_000);
+        assert_eq!(shared.current_source(), source);
+        assert!(shared.playing.load(Ordering::Acquire));
+        shared.looping.store(false, Ordering::Release);
+        set_autoplay(&shared, false);
+        seek_media(&shared, end - 0.4).unwrap();
+        wait_until(|| shared.finished.load(Ordering::Acquire));
+        toggle_playback(&shared).unwrap();
+        wait_until(|| position() < 1_000_000 && shared.playing.load(Ordering::Acquire));
+        assert_eq!(shared.current_source(), source);
+        toggle_playback(&shared).unwrap();
+        seek_media(&shared, end).unwrap();
+        toggle_playback(&shared).unwrap();
+        wait_until(|| position() < 1_000_000 && shared.playing.load(Ordering::Acquire));
+        assert_eq!(shared.current_source(), source);
+        shutdown(&shared);
+    }
 }

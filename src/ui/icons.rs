@@ -32,3 +32,20 @@ pub fn languages(p: &mut Painter, center: Vec2, color: Color) {
     p.line(a + vec2(0.0, -5.0), a + vec2(2.5, 5.0), 1.8, color);
     p.line(a + vec2(-1.5, 1.5), a + vec2(1.5, 1.5), 1.8, color);
 }
+
+/// Two mirrored return arrows.
+pub fn repeat(p: &mut Painter, center: Vec2, color: Color) {
+    for sign in [-1.0, 1.0] {
+        let point = |x: f32, y: f32| center + vec2(x * sign, y * sign);
+        let tip = point(5.0, -5.0);
+        for (a, b) in [
+            (point(-8.0, 1.0), point(-8.0, -3.0)),
+            (point(-8.0, -3.0), point(-6.0, -5.0)),
+            (point(-6.0, -5.0), tip),
+            (point(2.0, -8.0), tip),
+            (point(2.0, -2.0), tip),
+        ] {
+            p.line(a, b, 1.8, color);
+        }
+    }
+}

@@ -402,7 +402,9 @@ impl Playback {
                     }
                 }
             }
-            if self.playing && !redraw && self.index + 1 == self.paths.len() {
+            if self.playing && !redraw && self.index + 1 == self.paths.len()
+                && !shared.looping.load(Ordering::Acquire)
+            {
                 self.playing = false;
                 changed = true;
             }
@@ -419,7 +421,7 @@ impl Playback {
                 received = Some(command);
                 continue;
             }
-            let next = if redraw { self.index } else { self.index + 1 };
+            let next = if redraw { self.index } else { (self.index + 1) % self.paths.len() };
             if !matches!(pending, Some((index, _)) if index == next) {
                 drop(pending.take());
                 let frame = color::decode_reusing(

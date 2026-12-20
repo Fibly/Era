@@ -218,6 +218,8 @@ pub struct Shared {
     pub probed_source: Mutex<String>,
     pub prime_on_probe: AtomicBool,
     pub last_probed_kind: Mutex<MediaKind>,
+    pub looping: AtomicBool,
+    pub finished: AtomicBool,
     pub demux_eof: AtomicBool,
     /// True while the engine reports that playback is buffering.
     pub buffering: AtomicBool,
@@ -297,6 +299,8 @@ impl Shared {
             probed_source: Mutex::new(String::new()),
             prime_on_probe: AtomicBool::new(false),
             last_probed_kind: Mutex::new(MediaKind::Video),
+            looping: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
             demux_eof: AtomicBool::new(false),
             buffering: AtomicBool::new(false),
             subtitles_enabled: AtomicBool::new(loaded.subtitles_enabled),
