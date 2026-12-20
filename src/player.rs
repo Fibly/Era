@@ -76,17 +76,17 @@ pub fn build_engine() -> EngineWiring {
 /// Overlap the engine's orderly shutdown with the window and GPU teardown.
 /// Both the caption button and Alt+F4 can initiate this, but only once.
 pub fn begin_shutdown(shared: &Arc<Shared>) {
-    // Stop accepting file handoffs before the window disappears. The GPU
-    // driver can take hundreds of milliseconds to release a swapchain.
-    if let Some(watcher) = shared.watcher.lock().ok().and_then(|mut slot| slot.take()) {
-        watcher.stop();
-    }
     let hwnd = shared.hwnd();
     if hwnd != 0 {
         use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
         unsafe {
             let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
         }
+    }
+    // Join the listener after hiding so scheduler delays cannot hold
+    // the last frame on screen. Release the name before GPU teardown.
+    if let Some(watcher) = shared.watcher.lock().ok().and_then(|mut slot| slot.take()) {
+        watcher.stop();
     }
     if let Ok(mut task) = shared.shutdown.lock() && task.is_none() {
         let worker = shared.clone();
@@ -698,7 +698,7 @@ pub fn sync_window_chrome(shared: &Shared) {
         let Ok(last) = LAST_CORNER_APPLY.lock() else {
             return;
         };
-        now - *last < 2_000
+        now.saturating_sub(*last) < 2_000
     };
     if unchanged && recently_applied {
         return;

@@ -24,6 +24,8 @@ pub struct EraApp {
     startup: Option<mpsc::Sender<()>>,
     #[cfg(era_stream_uploads)]
     first_paint: Option<crate::video::first_picture::Opening>,
+    #[cfg(era_stream_uploads)]
+    presentation: crate::video::first_picture::PresentationWarmup,
     video: video_layer::VideoLayer,
     subtitle_ui: subtitles::SubtitleUi,
     preview_ui: seek_preview::PreviewUi,
@@ -64,6 +66,8 @@ impl EraApp {
             startup: None,
             #[cfg(era_stream_uploads)]
             first_paint: None,
+            #[cfg(era_stream_uploads)]
+            presentation: Default::default(),
             video: video_layer::VideoLayer::default(),
             subtitle_ui: subtitles::SubtitleUi::default(),
             preview_ui: seek_preview::PreviewUi::default(),
@@ -198,10 +202,16 @@ impl App for EraApp {
             self.shared.store_waker(waker);
         }
         #[cfg(era_stream_uploads)]
-        drop(self.first_paint.take());
+        {
+            drop(self.first_paint.take());
+            self.presentation.release();
+        }
         if let Some(ready) = self.startup.take() {
             let _ = ready.send(());
         }
+        // Folder enumeration, preview workers and update checks are not
+        // needed to decode the first picture or create the window.
+        player::spawn_background_pumps(self.shared.clone());
         ctx.theme.dark = true;
         ctx.clear_color = Color::BLACK;
     }
@@ -228,6 +238,9 @@ impl App for EraApp {
         let Some(opening) = self.shared.video.with_first_picture(|picture| {
             crate::video::first_picture::paint(&self.shared, window, picture)
         }) else { return false };
+        if opening.is_some() {
+            self.presentation.start(self.shared.hwnd() as isize);
+        }
         self.first_paint = opening;
         true
     }
@@ -242,6 +255,8 @@ impl App for EraApp {
         // Closing during graphics setup must release the waiting opener
         // without starting the playback clock.
         drop(self.startup.take());
+        // If the swapchain is in progress, keep its driver loaded until
+        // the graphics worker finishes. Dropping the app releases it.
         #[cfg(era_stream_uploads)]
         drop(self.first_paint.take());
         player::begin_shutdown(&self.shared);
