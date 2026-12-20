@@ -42,6 +42,10 @@ seeking, and live-tunable glass appearance.
 - **Keyboard shortcuts** — Space toggles playback, ←/→ seek ±5 s (hold to
   repeat), `,` / `.` step one frame, `N` / `P` move through the playlist, and
   Escape leaves fullscreen.
+- **Zoom** — Scroll over the picture to zoom around the pointer. Press
+  `+` or `=` to zoom in, `-` to zoom out and `0` to fit. Zoom ranges from
+  25% to 800% of the fitted picture and resets when a new file opens.
+  When zoomed in, hold the left mouse button and drag the picture to pan.
 - **Single instance** — launching Era again (for example "Open with" on a
   media file while it runs) hands the file to the running player.
 

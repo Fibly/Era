@@ -159,10 +159,15 @@ impl EraApp {
         }
     }
 
-    /// The picture, the audio visualizer and the empty-state hint. Returns
-    /// the video area and the letterboxed fit rect.
-    fn draw_backdrop(&mut self, ctx: &mut Context, video_area: Rect) -> Rect {
-        let fit;
+    /// Update the picture and return its fitted rectangle for subtitles.
+    fn draw_backdrop(&mut self, ctx: &mut Context, video_area: Rect, menu_open: bool) -> Rect {
+        let fit = self.video.fit(video_area);
+        if fit.is_positive() && !menu_open && !self.pill.timeline_active() {
+            let controls = pill::rect_for(ctx.screen);
+            self.video.zoom.update(ctx, video_area, fit, controls);
+        } else {
+            self.video.zoom.cancel_pan();
+        }
         {
             let empty = self.kind != MediaKind::Audio
                 && self.title.is_empty()
@@ -176,11 +181,7 @@ impl EraApp {
             };
             let mut painter = ctx.background();
             painter.fill(video_area.expand(64.0), 0.0, backdrop);
-            fit = if self.kind == MediaKind::Audio {
-                Rect::NOTHING
-            } else {
-                self.video.draw(&mut painter, video_area)
-            };
+            self.video.draw(&mut painter, video_area, fit);
         };
         if self.kind == MediaKind::Audio {
             visualizer::draw(ctx, video_area, &self.levels);
@@ -325,6 +326,7 @@ impl App for EraApp {
         // The library page replaces the player surface entirely: no media
         // shortcuts, no controls, no seek previews while browsing.
         if browsing {
+            self.video.zoom.cancel_pan();
             self.refresh_library(ctx);
             let screen = ctx.screen;
             let fullscreen_layout = crate::window_frame::fullscreen_layout();
@@ -371,7 +373,12 @@ impl App for EraApp {
         let title_h = if fullscreen_layout { 0.0 } else { title_bar::HEIGHT };
         let video_area = Rect { min: vec2(0.0, title_h), max: vec2(screen.max.x, screen.max.y) };
 
-        let fit = self.draw_backdrop(ctx, video_area);
+        self.video.zoom.reset_on_open(self.shared.sequence.generation());
+        let menu_open = self.settings_open
+            || ctx.popup_open(crate::ui::sequence_settings_id())
+            || ctx.popup_open(crate::ui::quick_settings_id())
+            || ctx.popup_open(crate::ui::quick_language_id());
+        let fit = self.draw_backdrop(ctx, video_area, menu_open);
         self.subtitle_ui.draw(
             ctx,
             &self.cue,
@@ -380,6 +387,10 @@ impl App for EraApp {
             video_area,
             fit,
         );
+        if self.video.has_picture() && !menu_open {
+            let toast_height = self.toasts.len() as f32 * toasts::ROW;
+            self.video.zoom.draw_feedback(ctx, video_area, toast_height);
+        }
         self.skip_indicator.draw(ctx, video_area);
         if title_h > 0.0 {
             title_bar::draw(ctx, screen, &self.shared, &self.title);
