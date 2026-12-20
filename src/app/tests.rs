@@ -86,20 +86,28 @@ fn settings_keyboard_and_toast_lifetime() {
             (width - 760) as f32 * 0.5,
             if height == 520 { 0.0 } else { 120.0 },
         );
-        for (y, pane) in [
-            (189.0, 3),
-            (232.0, 4),
-            (276.0, 5),
-        ] {
-            let position = vec2(110.0, y) + offset;
+        let click = |head: &mut Headless, app: &mut EraApp, position| {
             for event in [
-                Event::PointerMoved(position),
+                Event::PointerMoved(position + offset),
                 Event::PointerDown,
                 Event::PointerUp,
             ] {
-                head.step(&mut app, 1.0 / 60.0, &[event]);
+                head.step(app, 1.0 / 60.0, &[event]);
             }
-            head.settle(&mut app, 0.25);
+            head.settle(app, 0.25);
+        };
+        click(&mut head, &mut app, vec2(110.0, 189.0));
+        assert_eq!(app.settings_pane, 3);
+        click(&mut head, &mut app, vec2(610.0, 248.0));
+        if let Ok(dir) = std::env::var("ERA_TEST_CAPTURE") {
+            let path = std::path::Path::new(&dir).join(format!("appearance-{width}.rgba"));
+            std::fs::write(path, head.pixels()).unwrap();
+        }
+        click(&mut head, &mut app, vec2(485.0, 338.0));
+        assert_eq!(shared.settings.get().audio_layout, crate::settings::AudioLayout::Bars);
+
+        for (y, pane) in [(232.0, 4), (276.0, 5)] {
+            click(&mut head, &mut app, vec2(110.0, y));
             assert_eq!(app.settings_pane, pane);
         }
         head.step(&mut app, 1.0 / 60.0, &[Event::Key(Key::Escape)]);

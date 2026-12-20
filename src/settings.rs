@@ -84,6 +84,7 @@ impl Default for GlassSettings {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub audio_layout: AudioLayout,
     pub playback_speed: f32,
     pub volume: f32,
     pub dynamic_fullscreen: bool,
@@ -98,6 +99,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            audio_layout: AudioLayout::default(),
             playback_speed: 1.0,
             volume: 0.8,
             dynamic_fullscreen: false,
@@ -106,6 +108,28 @@ impl Default for Settings {
             autoplay: true,
             glass: GlassSettings::default(),
             sequence: Default::default(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AudioLayout {
+    #[default]
+    CoverAndBackdrop,
+    Backdrop,
+    Cover,
+    Bars,
+}
+
+impl AudioLayout {
+    pub const ALL: [Self; 4] = [Self::CoverAndBackdrop, Self::Backdrop, Self::Cover, Self::Bars];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CoverAndBackdrop => "Cover and backdrop",
+            Self::Backdrop => "Backdrop only",
+            Self::Cover => "Cover only",
+            Self::Bars => "Bars only",
         }
     }
 }

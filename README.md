@@ -108,6 +108,17 @@ built-in mark. The title bar, empty state and running window use this icon.
 Installed shortcuts and the executable keep their original icon. Bright
 accents are darkened on controls to keep white labels readable.
 
+### Audio visualizer
+
+Open an audio file to see its frequency spectrum. With embedded artwork, Era
+shows the cover, track title and artist over a blurred copy of the cover.
+If the title is missing, Era uses the filename. Tracks without usable
+artwork show bars only.
+
+In **Settings → Appearance → Album artwork**, choose **Cover and backdrop**
+(the default), **Backdrop only**, **Cover only** or **Bars only**. The bars
+follow the actual stereo output. Pausing playback stops spectrum analysis.
+
 ## Default player
 
 In **Settings → Default Player**, search for file types or browse the
@@ -170,7 +181,7 @@ src/
   library.rs       folder playlists and per-series track memory
   settings.rs      persisted settings (settings.json)
   thumbnail.rs     scrubber-hover thumbnail decoder
-  audio_meter.rs   frequency analysis of the player’s output for the dots
+  audio_meter.rs   frequency analysis of the player’s stereo output
   updates.rs       self-updating against the signed release manifest
   window_frame.rs  aspect-ratio-locked resize drags (Win32 subclass)
 ```
