@@ -48,12 +48,12 @@ impl Visualizer {
             self.spectrum
                 .as_mut()
                 .unwrap()
-                .update(&mut monitor, ctx.theme.reduce_motion);
+                .update(&mut monitor, ctx.theme.reduce_motion, ctx.time);
             self.next_tick = ctx.time
                 + if ctx.theme.reduce_motion {
                     0.1
                 } else {
-                    1.0 / 40.0
+                    1.0 / 60.0
                 };
         }
         ctx.request_repaint_after(Duration::from_secs_f64(self.next_tick - ctx.time));
