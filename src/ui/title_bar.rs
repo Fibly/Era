@@ -36,6 +36,9 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
     let drag = ui.interact(ui.id.with("drag"), full, Sense::Drag);
     if drag.pressed {
         player::drag_window(&shared);
+        // The native move loop consumes the mouse-up. End this press here
+        // so rust-glass releases its active widget on the same frame.
+        ui.ctx.input.down = false;
     }
     if drag.double_clicked {
         player::maximize_window(&shared);

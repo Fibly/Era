@@ -82,7 +82,9 @@ impl Zoom {
         } else if plus || minus {
             (self.steps + if plus { 1.0 } else { -1.0 }, area.center())
         } else if input.scroll.y != 0.0
-            && !input.down
+            // A native control can consume mouse-up. Only a real picture
+            // drag owns the wheel here. The player guards its sliders.
+            && self.drag_from.is_none()
             && area.contains(pointer)
             && !controls.contains(pointer)
         {

@@ -162,7 +162,9 @@ impl EraApp {
     /// Update the picture and return its fitted rectangle for subtitles.
     fn draw_backdrop(&mut self, ctx: &mut Context, video_area: Rect, menu_open: bool) -> Rect {
         let fit = self.video.fit(video_area);
-        if fit.is_positive() && !menu_open && !self.pill.timeline_active() {
+        // A pending seek may outlive the drag. It doesn't own the viewport.
+        let dragging_control = self.pill.scrub.is_some() || self.pill.volume_active;
+        if fit.is_positive() && !menu_open && !dragging_control {
             let controls = pill::rect_for(ctx.screen);
             self.video.zoom.update(ctx, video_area, fit, controls);
         } else {

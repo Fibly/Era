@@ -32,9 +32,28 @@ fn picture_zoom_respects_controls_and_file_changes() {
         }
         assert_eq!(app.video.zoom.scale(), 2.0);
 
+        // The native window move loop consumes the release outside rust-glass.
+        let caption = vec2(170.0, 16.0);
+        head.step(&mut app, dt, &[Event::PointerMoved(caption), Event::PointerDown]);
+        head.step(&mut app, dt, &[Event::PointerMoved(center), wheel.clone()]);
+        assert!(app.video.zoom.scale() > 2.0);
+        head.step(&mut app, dt, &[Event::PointerUp, Event::Scroll(vec2(0.0, -56.0))]);
+        assert_eq!(app.video.zoom.scale(), 2.0);
+
+        // A press outside the picture must not suppress subsequent scroll
+        // events when another control consumes the button release.
+        head.step(&mut app, dt, &[Event::PointerMoved(vec2(26.0, 16.0)), Event::PointerDown]);
+        head.step(&mut app, dt, &[Event::PointerMoved(center), wheel.clone()]);
+        assert!(app.video.zoom.scale() > 2.0);
+        head.step(&mut app, dt, &[Event::Focus(false)]);
+        head.step(&mut app, dt, &[Event::Focus(true), Event::Scroll(vec2(0.0, -56.0))]);
+        assert_eq!(app.video.zoom.scale(), 2.0);
+
         let start = center + vec2(15.0, 0.0);
         head.step(&mut app, dt, &[Event::PointerMoved(start), Event::PointerDown]);
         assert_eq!(app.video.zoom.offset(), Vec2::ZERO);
+        head.step(&mut app, dt, &[wheel.clone()]);
+        assert_eq!(app.video.zoom.scale(), 2.0);
         head.step(&mut app, dt, &[Event::PointerMoved(start + vec2(60.0, -20.0))]);
         let offset = app.video.zoom.offset();
         assert!((offset.x * width as f32 - 60.0).abs() < 0.01);
