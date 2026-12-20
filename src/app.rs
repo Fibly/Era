@@ -108,10 +108,13 @@ impl EraApp {
     }
 
     fn open_media(&self, source: &str) {
+        self.open_request(crate::playback::PlayRequest::local(source));
+    }
+
+    fn open_request(&self, request: crate::playback::PlayRequest) {
         let shared = self.shared.clone();
-        let source = source.to_string();
         std::thread::spawn(move || {
-            if let Err(error) = player::open_source(&shared, &source) {
+            if let Err(error) = crate::playback::open_request(&shared, request, None) {
                 shared.set_error(Some(error));
             }
         });
@@ -298,7 +301,8 @@ impl App for EraApp {
         self.playing = self.shared.playing.load(Ordering::Acquire);
         self.time = self.shared.time.lock().map(|time| *time).unwrap_or_default();
         let source = self.shared.current_source();
-        self.title = crate::library::file_name(&source);
+        self.title = crate::playback::current_title(&self.shared)
+            .unwrap_or_else(|| crate::library::file_name(&source));
         self.error = self.shared.error.lock().ok().and_then(|error| error.clone());
         self.cue = self.shared.cue.lock().ok().and_then(|cue| cue.clone());
         self.levels = self.shared.levels.lock().map(|levels| *levels).unwrap_or([0.0; 24]);
@@ -326,7 +330,9 @@ impl App for EraApp {
             );
             self.handle_library_actions(actions);
             if ctx.input.take_key(Key::Escape) {
-                if self.library_ui.pick_open() {
+                if self.library_ui.source_open() {
+                    self.library_ui.close_source();
+                } else if self.library_ui.pick_open() {
                     self.library_ui.close_pick();
                 } else if self.library_ui.add_open() {
                     self.library_ui.close_add();
@@ -558,10 +564,45 @@ impl EraApp {
                 }
                 library_page::Action::CancelRename => self.library_ui.close_rename(),
                 library_page::Action::AddSource => {
-                    self.shared.notify(
-                        "More sources are coming soon",
-                        Some("Jellyfin and other backends will live here.".to_string()),
-                    );
+                    self.library_ui.begin_source_add();
+                }
+                library_page::Action::EditSource(id) => {
+                    if let Some(source) = self.shared.sources.get(&id) {
+                        self.library_ui.begin_source_edit(&source);
+                    }
+                }
+                library_page::Action::RemoveSource(id) => {
+                    if let Some(source) = self.shared.sources.remove(&id) {
+                        self.shared.jellyfin.forget(&id);
+                        self.shared.notify("Source removed", Some(source.name));
+                    }
+                }
+                library_page::Action::RefreshSource(id) => {
+                    if let Some(source) = self.shared.sources.get(&id) {
+                        if source.is_jellyfin() {
+                            self.shared.jellyfin.refresh(&source);
+                        } else {
+                            self.shared.notify("Stream ready", Some(source.name));
+                        }
+                    }
+                }
+                library_page::Action::PlayCustom { source, title } => {
+                    self.shared.set_library_open(false);
+                    self.open_request(crate::playback::PlayRequest::custom(&source, &title));
+                }
+                library_page::Action::PlayJellyfin { source, item_id, title } => {
+                    self.shared.set_library_open(false);
+                    self.open_request(crate::playback::PlayRequest::jellyfin(
+                        &source, &item_id, &title,
+                    ));
+                }
+                library_page::Action::MarkJellyfinPlayed { source, item_id } => {
+                    self.shared.jellyfin.mark_played(&source, &item_id);
+                    self.shared.notify("Marked as played", None);
+                }
+                library_page::Action::MarkJellyfinUnplayed { source, item_id } => {
+                    self.shared.jellyfin.mark_unplayed(&source, &item_id);
+                    self.shared.notify("Marked as unplayed", None);
                 }
                 library_page::Action::RemoveSeries(id) => {
                     self.shared.library.remove_series(&id);

@@ -5,6 +5,7 @@
 
 use crate::media_library::{EntryKind, EntryView, ItemCard, LibraryView, SeriesView};
 use crate::state::Shared;
+use crate::ui::split_button::{Glyph, SplitButton};
 use crate::ui::{artwork, dropdown, ellipsize, sheet, strip};
 use rust_glass::accessibility::Role;
 use rust_glass::prelude::*;
@@ -52,6 +53,8 @@ pub enum Nav {
     Continue,
     Series(String),
     Season { series: String, entry: String },
+    Jellyfin(crate::ui::jellyfin_page::View),
+    Custom { source: String },
 }
 
 /// What the page did this frame, for the app to act on.
@@ -69,9 +72,15 @@ pub enum Action {
     RemoveEntry { series: String, entry: String },
     /// Drag-reordered seasons and movies of a series, by entry id.
     ReorderEntries { series: String, order: Vec<String> },
-    /// The placeholder at the bottom of the sidebar; future backends like
-    /// Jellyfin servers will live here.
+    /// Open the Add source picker.
     AddSource,
+    EditSource(String),
+    RemoveSource(String),
+    RefreshSource(String),
+    PlayCustom { source: String, title: String },
+    PlayJellyfin { source: String, item_id: String, title: String },
+    MarkJellyfinPlayed { source: String, item_id: String },
+    MarkJellyfinUnplayed { source: String, item_id: String },
 }
 
 /// State that outlives a single frame.
@@ -87,6 +96,10 @@ pub struct LibraryUi {
     nav: Nav,
     /// Series whose seasons are folded away in the sidebar tree.
     collapsed: HashSet<String>,
+    /// Jellyfin servers whose libraries are folded away in the sidebar tree.
+    collapsed_sources: HashSet<String>,
+    jellyfin: crate::ui::jellyfin_page::JellyfinUi,
+    source_sheet: crate::ui::source_sheet::SourceSheet,
 }
 
 struct CachedThumb {
@@ -153,6 +166,22 @@ impl LibraryUi {
         self.rename.is_some()
     }
 
+    pub fn begin_source_add(&mut self) {
+        self.source_sheet.begin_add();
+    }
+
+    pub fn begin_source_edit(&mut self, source: &crate::sources::Source) {
+        self.source_sheet.begin_edit(source);
+    }
+
+    pub fn source_open(&self) -> bool {
+        self.source_sheet.is_open()
+    }
+
+    pub fn close_source(&mut self) {
+        self.source_sheet.close();
+    }
+
     /// Falls back to the top when the open series or season was removed.
     fn heal(&mut self, view: &LibraryView) {
         let alive = |series: &str, entry: Option<&str>| {
@@ -169,6 +198,18 @@ impl LibraryUi {
             _ => {}
         }
     }
+
+    fn heal_sources(&mut self, shared: &Shared) {
+        match &self.nav {
+            Nav::Jellyfin(view) if shared.sources.get(view.source()).is_none() => {
+                self.nav = Nav::Home;
+            }
+            Nav::Custom { source } if shared.sources.get(source).is_none() => {
+                self.nav = Nav::Home;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Draws the page over `area` (everything below the title bar).
@@ -182,6 +223,7 @@ pub fn draw(
     actions: &mut Vec<Action>,
 ) {
     state.heal(view);
+    state.heal_sources(shared);
     let dark = ctx.theme.dark;
     let background = if dark { Color::hex(0x181818) } else { Color::hex(0xF6F6F6) };
     let id = Id::new("library.page");
@@ -203,7 +245,7 @@ pub fn draw(
     );
     {
         let mut ui = Ui::new(ctx, layer, id.with("side"), sidebar);
-        sidebar_tree(&mut ui, sidebar, view, state, actions);
+        sidebar_tree(&mut ui, sidebar, shared, view, state, actions);
     }
     {
         let mut ui = Ui::new(ctx, layer, id.with("content"), content);
@@ -220,6 +262,7 @@ pub fn draw(
     if let Some((id, name)) = state.rename.as_mut() {
         rename_sheet(ctx, area, id.clone(), name, actions);
     }
+    state.source_sheet.draw(ctx, area, shared);
 
     // Drop thumbnails that have not been drawn for a while.
     let stale: Vec<String> = state
@@ -238,13 +281,21 @@ pub fn draw(
 /// The settings-style sidebar: fixed destinations, then the local films
 /// tree, with a source bar at the bottom for future backends (Jellyfin and
 /// other protocols). Right-clicking a series opens a menu to manage it.
-fn sidebar_tree(ui: &mut Ui, rect: Rect, view: &LibraryView, state: &mut LibraryUi, actions: &mut Vec<Action>) {
+fn sidebar_tree(
+    ui: &mut Ui,
+    rect: Rect,
+    shared: &Arc<Shared>,
+    view: &LibraryView,
+    state: &mut LibraryUi,
+    actions: &mut Vec<Action>,
+) {
     let dark = ui.surface.darkness() > 0.5;
     let fill = if dark { Color::black(0.22) } else { Color::black(0.035) };
     let separator = ui.surface.separator_color();
     ui.painter().fill(rect, 12.0, fill);
     ui.painter().stroke(rect, 12.0, 0.5, separator);
     let menu_id = Id::new("library.series-menu");
+    let source_menu_id = Id::new("library.source-menu");
     let bar_h = 42.0;
     let list = Rect::from_min_size(
         rect.min + vec2(8.0, 8.0),
@@ -271,8 +322,10 @@ fn sidebar_tree(ui: &mut Ui, rect: Rect, view: &LibraryView, state: &mut Library
                 };
                 let expanded = !state.collapsed.contains(&series.id);
                 ui.space(2.0);
+                // The same icon-tile row the sources use, so both sections
+                // of the tree read alike.
                 let (navigated, toggled, menu_at) =
-                    nav_row(ui, 0.0, &series.name, selected, Some(expanded));
+                    source_row(ui, Icon::Folder, &series.name, selected, Some(expanded));
                 if let Some(pos) = menu_at {
                     ui.ctx.set(
                         menu_id.with("state"),
@@ -296,6 +349,93 @@ fn sidebar_tree(ui: &mut Ui, rect: Rect, view: &LibraryView, state: &mut Library
                 }
             }
             ui.space(12.0);
+            ui.caption("SOURCES");
+            let sources = shared.sources.snapshot();
+            if sources.is_empty() {
+                ui.secondary("No servers or streams yet.");
+            }
+            for source in &sources {
+                match &source.kind {
+                    crate::sources::SourceKind::Jellyfin(_) => {
+                        let selected = matches!(
+                            &state.nav,
+                            Nav::Jellyfin(view) if view.source() == source.id
+                        );
+                        let expanded = !state.collapsed_sources.contains(&source.id);
+                        ui.space(2.0);
+                        let (navigated, toggled, menu_at) = source_row(
+                            ui,
+                            Icon::Layers,
+                            &source.name,
+                            selected,
+                            Some(expanded),
+                        );
+                        if let Some(pos) = menu_at {
+                            ui.ctx.set(
+                                source_menu_id.with("state"),
+                                SourceMenuState { source: source.id.clone(), pos },
+                            );
+                            ui.ctx.set_popup(source_menu_id, true);
+                        }
+                        if toggled {
+                            if expanded {
+                                state.collapsed_sources.insert(source.id.clone());
+                            } else {
+                                state.collapsed_sources.remove(&source.id);
+                            }
+                        }
+                        if navigated {
+                            state.collapsed_sources.remove(&source.id);
+                            state.nav = Nav::Jellyfin(crate::ui::jellyfin_page::View::Server {
+                                source: source.id.clone(),
+                            });
+                        }
+                        if expanded
+                            && let Some(snapshot) = shared.jellyfin.snapshot(&source.id)
+                        {
+                            for library in snapshot.libraries {
+                                let selected = matches!(
+                                    &state.nav,
+                                    Nav::Jellyfin(crate::ui::jellyfin_page::View::Library { source: s, library: l })
+                                        if s == &source.id && l == &library.id
+                                );
+                                if nav_row(ui, SEASON_INDENT, &library.name, selected, None).0 {
+                                    state.nav = Nav::Jellyfin(
+                                        crate::ui::jellyfin_page::View::Library {
+                                            source: source.id.clone(),
+                                            library: library.id.clone(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    crate::sources::SourceKind::Custom(_) => {
+                        let selected = matches!(
+                            &state.nav,
+                            Nav::Custom { source: id } if id == &source.id
+                        );
+                        ui.space(2.0);
+                        let (navigated, _, menu_at) =
+                            source_row(ui, Icon::Link, &source.name, selected, None);
+                        if let Some(pos) = menu_at {
+                            ui.ctx.set(
+                                source_menu_id.with("state"),
+                                SourceMenuState { source: source.id.clone(), pos },
+                            );
+                            ui.ctx.set_popup(source_menu_id, true);
+                        }
+                        if navigated {
+                            state.nav = Nav::Custom { source: source.id.clone() };
+                            actions.push(Action::PlayCustom {
+                                source: source.id.clone(),
+                                title: source.name.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            ui.space(12.0);
         });
     });
     // The source bar at the bottom: a placeholder for future backends like
@@ -307,6 +447,119 @@ fn sidebar_tree(ui: &mut Ui, rect: Rect, view: &LibraryView, state: &mut Library
         }
     });
     series_menu(ui, view, state, menu_id, actions);
+    source_menu(ui, shared, state, source_menu_id, actions);
+}
+
+/// What a source's context menu operates on, remembered between frames.
+#[derive(Clone, Default)]
+struct SourceMenuState {
+    source: String,
+    pos: Vec2,
+}
+
+/// The right-click menu of a sidebar source row: editing, refreshing or
+/// removing the saved server or stream. The rows match the series menu's
+/// tree styling.
+fn source_menu(
+    ui: &mut Ui,
+    shared: &Arc<Shared>,
+    _state: &mut LibraryUi,
+    menu_id: Id,
+    actions: &mut Vec<Action>,
+) {
+    let menu: SourceMenuState = ui.ctx.get(menu_id.with("state"));
+    let is_jellyfin = shared
+        .sources
+        .get(&menu.source)
+        .is_some_and(|source| source.is_jellyfin());
+    let anchor = Rect::from_min_size(menu.pos, vec2(1.0, 1.0));
+    popup(ui.ctx, menu_id, anchor, 210.0, |ui| {
+        if nav_row(ui, 0.0, "Edit source", false, None).0 {
+            actions.push(Action::EditSource(menu.source.clone()));
+            ui.ctx.set_popup(menu_id, false);
+        }
+        if is_jellyfin
+            && nav_row(ui, 0.0, "Refresh", false, None).0
+        {
+            actions.push(Action::RefreshSource(menu.source.clone()));
+            ui.ctx.set_popup(menu_id, false);
+        }
+        if nav_row(ui, 0.0, "Remove source", false, None).0 {
+            actions.push(Action::RemoveSource(menu.source.clone()));
+            ui.ctx.set_popup(menu_id, false);
+        }
+    });
+}
+
+/// A sidebar row with an icon tile, like the fixed destinations, plus an
+/// optional disclosure chevron: used for the sources and for the local
+/// series, whose seasons nest beneath them like a server's libraries.
+#[allow(clippy::type_complexity)]
+fn source_row(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    expanded: Option<bool>,
+) -> (bool, bool, Option<Vec2>) {
+    const ROW: f32 = 30.0;
+    let r = ui.allocate_response(vec2(ui.available_width(), ROW), Sense::Press);
+    ui.ctx.focusable(r.id);
+    if let Some(node) = ui.access(r.id, Role::Tab, r.rect) {
+        node.label(label).selected(selected);
+    }
+    if r.hovered && !selected {
+        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+    }
+    let chevron = expanded.map(|_| {
+        Rect::from_center_size(
+            vec2(r.rect.max.x - 14.0, r.rect.center().y),
+            vec2(18.0, ROW),
+        )
+    });
+    let chev = chevron.map(|hit| ui.interact(r.id.with("disclose"), hit, Sense::Click));
+    if chev.as_ref().map(|chev| chev.hovered).unwrap_or(false) {
+        ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
+    }
+    let hover = ui.ctx.animate_bool(r.id.with("h"), r.hovered && !selected, Tuning::SNAP);
+    let fill =
+        if selected { ui.ctx.theme.accent } else { ui.surface.fill_color().fade(hover * 0.6) };
+    let dark = ui.surface.darkness() > 0.5;
+    let (tile_top, tile_bottom, glyph) = if dark {
+        (Color::hex(0x5A5A5E), Color::hex(0x2C2C2E), Color::WHITE)
+    } else {
+        (Color::hex(0xEAEAEC), Color::hex(0xBEC0C4), Color::gray(0.28))
+    };
+    let text_color = if selected { Color::WHITE } else { ui.surface.text_color() };
+    let st = TextStyle::new(12.5).weight(if selected { Weight::Semibold } else { Weight::Medium });
+    let max_text =
+        r.rect.width() - 48.0 - if expanded.is_some() { 18.0 } else { 0.0 };
+    let label = ellipsize(ui.ctx, label, &st, max_text.max(24.0));
+    let layout = ui.layout_text(&label, &st);
+    let mut p = ui.painter();
+    p.fill(r.rect, 7.0, fill);
+    let tile =
+        Rect::from_center_size(vec2(r.rect.min.x + 16.0, r.rect.center().y), Vec2::splat(20.0));
+    p.gradient(tile, 6.0, tile_top, tile_bottom, vec2(0.0, 1.0));
+    p.icon(tile.center(), 13.0, icon, glyph);
+    p.text(
+        vec2(tile.max.x + 8.0, r.rect.center().y - layout.size.y * 0.5),
+        &layout,
+        text_color,
+    );
+    if let Some(hit) = chevron {
+        let open = expanded.unwrap_or(false);
+        ui.painter().icon(
+            hit.center(),
+            10.0,
+            if open { Icon::ChevronDown } else { Icon::ChevronRight },
+            text_color.fade(0.6),
+        );
+    }
+    ui.focus_ring(r.id, r.rect, 7.0);
+    let toggled = chev.map(|chev| chev.clicked).unwrap_or(false);
+    let menu_at = r.secondary_clicked.then_some(r.pointer).flatten();
+    (r.clicked, toggled, menu_at)
 }
 
 /// What a series' context menu operates on, remembered between frames.
@@ -692,7 +945,138 @@ fn content_view(
             },
             None => state.nav = Nav::Home,
         },
+        Nav::Jellyfin(view) => {
+            let mut jactions = Vec::new();
+            crate::ui::jellyfin_page::draw(
+                ui,
+                rect,
+                shared,
+                &view,
+                &mut state.jellyfin,
+                &mut jactions,
+            );
+            for action in jactions {
+                match action {
+                    crate::ui::jellyfin_page::Action::OpenServer { source } => {
+                        state.nav = Nav::Jellyfin(crate::ui::jellyfin_page::View::Server { source });
+                        ui.ctx.request_relayout();
+                    }
+                    crate::ui::jellyfin_page::Action::OpenLibrary { source, library } => {
+                        state.nav = Nav::Jellyfin(crate::ui::jellyfin_page::View::Library {
+                            source,
+                            library,
+                        });
+                        ui.ctx.request_relayout();
+                    }
+                    crate::ui::jellyfin_page::Action::OpenSeries { source, series } => {
+                        state.nav = Nav::Jellyfin(crate::ui::jellyfin_page::View::Series {
+                            source,
+                            series,
+                        });
+                        ui.ctx.request_relayout();
+                    }
+                    crate::ui::jellyfin_page::Action::OpenSeason { source, series, season } => {
+                        state.nav = Nav::Jellyfin(crate::ui::jellyfin_page::View::Season {
+                            source,
+                            series,
+                            season,
+                        });
+                        ui.ctx.request_relayout();
+                    }
+                    crate::ui::jellyfin_page::Action::OpenMovie { source, library, movie } => {
+                        state.nav = Nav::Jellyfin(crate::ui::jellyfin_page::View::Movie {
+                            source,
+                            library,
+                            movie,
+                        });
+                        ui.ctx.request_relayout();
+                    }
+                    crate::ui::jellyfin_page::Action::Play { source, item_id, title } => {
+                        actions.push(Action::PlayJellyfin { source, item_id, title });
+                    }
+                    crate::ui::jellyfin_page::Action::MarkPlayed { source, item_id } => {
+                        actions.push(Action::MarkJellyfinPlayed { source, item_id });
+                    }
+                    crate::ui::jellyfin_page::Action::MarkUnplayed { source, item_id } => {
+                        actions.push(Action::MarkJellyfinUnplayed { source, item_id });
+                    }
+                    crate::ui::jellyfin_page::Action::Refresh { source } => {
+                        actions.push(Action::RefreshSource(source));
+                    }
+                    crate::ui::jellyfin_page::Action::Edit { source } => {
+                        actions.push(Action::EditSource(source));
+                    }
+                    crate::ui::jellyfin_page::Action::Remove { source } => {
+                        actions.push(Action::RemoveSource(source));
+                    }
+                }
+            }
+        }
+        Nav::Custom { source } => custom_source_view(ui, rect, shared, &source, actions),
     }
+}
+
+/// A saved custom stream: a single page with the same edit/remove controls
+/// as a Jellyfin server, plus a large play button.
+fn custom_source_view(
+    ui: &mut Ui,
+    rect: Rect,
+    shared: &Arc<Shared>,
+    source_id: &str,
+    actions: &mut Vec<Action>,
+) {
+    let Some(source) = shared.sources.get(source_id) else {
+        ui.secondary("This source no longer exists.");
+        return;
+    };
+    let header = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER_H));
+    let title_style = TextStyle::new(21.0).weight(Weight::Bold);
+    let title_layout = ui.layout_text(&source.name, &title_style);
+    let text_color = ui.surface.text_color();
+    ui.in_rect("custom.header", header, |ui| {
+        let y = header.min.y + (HEADER_H - title_layout.size.y) * 0.5;
+        ui.painter().text(vec2(header.min.x, y), &title_layout, text_color);
+        let controls = Rect::from_min_size(
+            vec2(header.max.x - 240.0, y + (title_layout.size.y - 38.0) * 0.5),
+            vec2(240.0, 38.0),
+        );
+        ui.in_rect("custom.header.actions", controls, |ui| {
+            ui.horizontal_right(|ui| {
+                if ui.add(Button::new("Play").icon(Icon::Play)).clicked() {
+                    actions.push(Action::PlayCustom {
+                        source: source.id.clone(),
+                        title: source.name.clone(),
+                    });
+                }
+                ui.space(6.0);
+                // The + button: one control that parts into the stream's
+                // actions.
+                let drops = [
+                    (Glyph::Icon(Icon::Pencil), Color::ORANGE),
+                    (Glyph::Icon(Icon::Trash), Color::RED),
+                ];
+                match SplitButton::new(Icon::Plus, &drops).show(ui) {
+                    Some(0) => actions.push(Action::EditSource(source.id.clone())),
+                    Some(1) => actions.push(Action::RemoveSource(source.id.clone())),
+                    _ => {}
+                }
+            });
+        });
+    });
+    let body = below(rect, HEADER_H);
+    ui.in_rect("custom.body", body, |ui| {
+        if let Some(custom) = source.custom() {
+            ui.secondary(&format!("Stream type · {}", custom.stream_kind.label()));
+            ui.space(8.0);
+            ui.secondary(&format!(
+                "{} header{} configured with this stream.",
+                custom.headers.len(),
+                if custom.headers.len() == 1 { "" } else { "s" }
+            ));
+            ui.space(8.0);
+            ui.secondary("Play from the sidebar or the Play button above.");
+        }
+    });
 }
 
 /// Home: the continue row and the series grid.
@@ -715,7 +1099,8 @@ fn home_view(
     );
     let body = below(rect, HEADER_H);
     ui.in_rect("home.body", body, |ui| {
-        if view.series.is_empty() {
+        let has_sources = shared.sources.snapshot().iter().any(|source| source.is_jellyfin());
+        if view.series.is_empty() && !has_sources {
             empty_state(ui, state);
             return;
         }
@@ -729,22 +1114,128 @@ fn home_view(
                 });
                 ui.space(14.0);
             }
-            ui.strong("All films");
-            ui.space(8.0);
+            if !view.series.is_empty() {
+                ui.strong("Local films");
+                ui.space(8.0);
+                let card_w = fit_card_width(ui.available_width());
+                for chunk in view.series.chunks(per_row(ui, card_w)) {
+                    ui.horizontal(|ui| {
+                        for series in chunk {
+                            show_series_card(ui, state, series, card_w);
+                            ui.space(CARD_GAP);
+                        }
+                    });
+                    ui.space(6.0);
+                }
+            }
+            jellyfin_sections(ui, shared, state, actions, true);
+            ui.space(24.0);
+        });
+    });
+}
+
+/// True when any Jellyfin server has items in progress, so the continue
+/// page has something to show even without local progress.
+fn jellyfin_has_resume(shared: &Arc<Shared>) -> bool {
+    shared
+        .sources
+        .snapshot()
+        .iter()
+        .filter(|source| source.is_jellyfin())
+        .any(|source| {
+            shared
+                .jellyfin
+                .snapshot(&source.id)
+                .is_some_and(|snapshot| !snapshot.resume.is_empty())
+        })
+}
+
+/// One section per Jellyfin server: its resume items as thumbnail cards and,
+/// on the home page, its libraries as wide tiles. Clicking a card plays the
+/// item or drills into the series.
+fn jellyfin_sections(
+    ui: &mut Ui,
+    shared: &Arc<Shared>,
+    state: &mut LibraryUi,
+    actions: &mut Vec<Action>,
+    include_libraries: bool,
+) {
+    for source in shared
+        .sources
+        .snapshot()
+        .into_iter()
+        .filter(|source| source.is_jellyfin())
+    {
+        let Some(snapshot) = shared.jellyfin.snapshot(&source.id) else { continue };
+        if snapshot.libraries.is_empty() && snapshot.resume.is_empty() {
+            continue;
+        }
+        ui.space(14.0);
+        // The section carries the source's own name, the same label the
+        // sidebar shows, so renaming a source follows it everywhere.
+        ui.strong(&source.name);
+        ui.space(8.0);
+        if !snapshot.resume.is_empty() {
             let card_w = fit_card_width(ui.available_width());
-            for chunk in view.series.chunks(per_row(ui, card_w)) {
+            for chunk in snapshot.resume.chunks(per_row(ui, card_w)) {
                 ui.horizontal(|ui| {
-                    for series in chunk {
-                        show_series_card(ui, state, series, card_w);
+                    for item in chunk {
+                        let clicked = crate::ui::jellyfin_page::item_card(
+                            ui,
+                            &mut state.jellyfin,
+                            item,
+                            card_w,
+                        );
+                        if clicked {
+                            if item.is_series() {
+                                state.nav = Nav::Jellyfin(
+                                    crate::ui::jellyfin_page::View::Series {
+                                        source: source.id.clone(),
+                                        series: item.id.clone(),
+                                    },
+                                );
+                                ui.ctx.request_relayout();
+                            } else {
+                                actions.push(Action::PlayJellyfin {
+                                    source: source.id.clone(),
+                                    item_id: item.id.clone(),
+                                    title: item.name.clone(),
+                                });
+                            }
+                        }
                         ui.space(CARD_GAP);
                     }
                 });
                 ui.space(6.0);
             }
-            ui.space(24.0);
-        });
-    });
+        }
+        if include_libraries && !snapshot.libraries.is_empty() {
+            ui.space(4.0);
+            let card_w = crate::ui::jellyfin_page::library_card_width(ui.available_width());
+            for chunk in snapshot.libraries.chunks(per_row(ui, card_w)) {
+                ui.horizontal(|ui| {
+                    for library in chunk {
+                        if crate::ui::jellyfin_page::library_card(
+                            ui,
+                            &mut state.jellyfin,
+                            library,
+                            card_w,
+                        ) {
+                            state.nav = Nav::Jellyfin(crate::ui::jellyfin_page::View::Library {
+                                source: source.id.clone(),
+                                library: library.id.clone(),
+                            });
+                            ui.ctx.request_relayout();
+                        }
+                        ui.space(CARD_GAP);
+                    }
+                });
+                ui.space(8.0);
+            }
+        }
+    }
 }
+
 /// Continue watching as a wrapping grid of cards.
 fn continue_view(
     ui: &mut Ui,
@@ -764,28 +1255,32 @@ fn continue_view(
     );
     let body = below(rect, HEADER_H);
     ui.in_rect("continue.body", body, |ui| {
-        if continue_cards.is_empty() {
+        if continue_cards.is_empty() && !jellyfin_has_resume(shared) {
             ui.secondary("Nothing in progress. Play something from your library.");
             return;
         }
         ScrollArea::new().id("library.continue-scroll").show(ui, |ui| {
-            let card_w = fit_card_width(ui.available_width());
-            for chunk in continue_cards.chunks(per_row(ui, card_w)) {
-                ui.horizontal(|ui| {
-                    for card in chunk {
-                        show_card(
-                            ui,
-                            state,
-                            card,
-                            card_w,
-                            shared.library.progress_for(&card.path),
-                            actions,
-                        );
-                        ui.space(CARD_GAP);
-                    }
-                });
-                ui.space(6.0);
+            if !continue_cards.is_empty() {
+                let card_w = fit_card_width(ui.available_width());
+                for chunk in continue_cards.chunks(per_row(ui, card_w)) {
+                    ui.horizontal(|ui| {
+                        for card in chunk {
+                            show_card(
+                                ui,
+                                state,
+                                card,
+                                card_w,
+                                shared.library.progress_for(&card.path),
+                                actions,
+                            );
+                            ui.space(CARD_GAP);
+                        }
+                    });
+                    ui.space(6.0);
+                }
+                ui.space(14.0);
             }
+            jellyfin_sections(ui, shared, state, actions, false);
             ui.space(24.0);
         });
     });

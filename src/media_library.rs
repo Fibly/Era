@@ -495,7 +495,8 @@ impl LibraryStore {
         Some((path, 0.0, false))
     }
 
-    pub fn remove_series(&self, id: &str) {        let thumbs = {
+    pub fn remove_series(&self, id: &str) {
+        let thumbs = {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
@@ -511,9 +512,8 @@ impl LibraryStore {
             }
             thumbs
         };
-        if thumbs.is_empty() {
-            return;
-        }
+        // Bump and save even when no thumbnails existed: skipping the save
+        // used to resurrect the series after a restart.
         for thumb in thumbs {
             let _ = std::fs::remove_file(thumb);
         }

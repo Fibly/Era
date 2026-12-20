@@ -143,9 +143,17 @@ pub fn is_audio_extension(extension: &str) -> bool {
     AUDIO_EXTENSIONS.contains(&extension)
 }
 
-/// The lowercased extension of `source`, when it has one.
+/// The lowercased extension of `source`, when it has one. Remote URLs are
+/// parsed from their path only, so query strings and fragments never hide or
+/// fake an extension.
 pub fn extension(source: &str) -> Option<String> {
-    Path::new(source)
+    let lower = source.to_ascii_lowercase();
+    let path = if lower.starts_with("http://") || lower.starts_with("https://") {
+        source.split(['?', '#']).next().unwrap_or(source)
+    } else {
+        source
+    };
+    Path::new(path)
         .extension()
         .and_then(|value| value.to_str())
         .map(str::to_ascii_lowercase)
