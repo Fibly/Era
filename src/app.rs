@@ -322,10 +322,7 @@ impl App for EraApp {
         self.error = self.shared.error.lock().ok().and_then(|error| error.clone());
         self.cue = self.shared.cue.lock().ok().and_then(|cue| cue.clone());
         let audio = self.kind == MediaKind::Audio && !browsing;
-        self.visualizer.sync(
-            ctx, &self.shared, audio.then_some(source.as_str()),
-            self.settings.audio_layout, self.playing,
-        );
+        self.visualizer.sync(ctx, &self.shared, audio, self.playing);
 
         // The library page replaces the player surface entirely: no media
         // shortcuts, no controls, no seek previews while browsing.

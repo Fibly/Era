@@ -52,18 +52,6 @@ seeking, and live-tunable glass appearance.
 - **Single instance** — launching Era again (for example "Open with" on a
   media file while it runs) hands the file to the running player.
 
-## Audio visualizer
-
-**Settings → Appearance → Album artwork** controls whether the visualizer
-shows a cover and backdrop (default), a soft backdrop, a cover above the
-bars or bars alone. Files without readable embedded artwork show just
-the bars. The glass picks up the colors behind each bar, using the same
-soft image as the backdrop when visible. The bars follow Era’s output
-from low to high frequencies. Pausing stops analysis, and Bars only
-skips artwork decoding.
-
-![Spectrum bars reflecting a sunset album cover](docs/audio-visualizer.webp)
-
 ## Image sequences
 
 Use **Open media**, drop a file, or open it from Explorer. Choose any
@@ -182,7 +170,7 @@ src/
   library.rs       folder playlists and per-series track memory
   settings.rs      persisted settings (settings.json)
   thumbnail.rs     scrubber-hover thumbnail decoder
-  audio_meter.rs   frequency analysis of the player’s stereo output
+  audio_meter.rs   frequency analysis of the player’s output for the dots
   updates.rs       self-updating against the signed release manifest
   window_frame.rs  aspect-ratio-locked resize drags (Win32 subclass)
 ```
