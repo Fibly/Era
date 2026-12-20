@@ -1135,6 +1135,66 @@ impl JellyfinStore {
         });
     }
 
+    /// The ordered queue for an item: every episode of its series (or just
+    /// the item itself for a movie). The live catalog is preferred; when the
+    /// series episodes cannot be fetched, the cached series detail stands
+    /// in, so the queue — and autoplay with it — survives a brief server
+    /// hiccup at the moment an episode is opened.
+    pub fn queue_for(&self, source_id: &str, item_id: &str, fallback_title: &str) -> Vec<QueueItem> {
+        let client = self
+            .inner
+            .sources
+            .get(source_id)
+            .filter(|source| source.is_jellyfin())
+            .and_then(|source| {
+                let jellyfin = source.jellyfin()?;
+                JellyfinClient::from_source(jellyfin).ok()
+            });
+        if let Some(client) = client {
+            let queue = client.queue_for(item_id, fallback_title);
+            // A single entry means the series episodes could not be fetched
+            // live; the cached detail may still know them.
+            if queue.len() > 1 {
+                return queue;
+            }
+        }
+        if let Some(queue) = self.cached_queue(source_id, item_id) {
+            return queue;
+        }
+        vec![QueueItem { item_id: item_id.to_string(), title: fallback_title.to_string() }]
+    }
+
+    /// The queue built from a cached series detail that contains `item_id`.
+    fn cached_queue(&self, source_id: &str, item_id: &str) -> Option<Vec<QueueItem>> {
+        let state = self.inner.state.lock().ok()?;
+        let prefix = format!("{source_id}:");
+        for (key, detail) in state.details.iter() {
+            if !key.starts_with(&prefix) {
+                continue;
+            }
+            let DetailState::Ready(detail) = detail else { continue };
+            let contains = detail
+                .seasons
+                .iter()
+                .any(|season| season.episodes.iter().any(|episode| episode.id == item_id));
+            if !contains {
+                continue;
+            }
+            return Some(
+                detail
+                    .seasons
+                    .iter()
+                    .flat_map(|season| season.episodes.iter())
+                    .map(|episode| QueueItem {
+                        item_id: episode.id.clone(),
+                        title: episode_queue_title(episode),
+                    })
+                    .collect(),
+            );
+        }
+        None
+    }
+
     fn request_images_for_snapshot(&self, source_id: &str, snapshot: &JellyfinSnapshot) {
         let mut jobs = Vec::new();
         {
@@ -1872,5 +1932,48 @@ mod tests {
         assert_eq!(mapped.runtime_seconds, 300.0);
         assert_eq!(mapped.user_data.position_seconds, 60.0);
         assert!(mapped.is_episode());
+    }
+
+    fn episode_item(id: &str, index: i32) -> JfItem {
+        JfItem {
+            id: id.to_string(),
+            name: format!("Episode {index}"),
+            kind: "Episode".to_string(),
+            index_number: Some(index),
+            parent_index_number: Some(1),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn queue_falls_back_to_the_cached_series_detail() {
+        let store = JellyfinStore::new(None, SourcesStore::load(None));
+        {
+            let mut state = store.inner.state.lock().unwrap();
+            state.details.insert(
+                detail_key("jf1", "s1"),
+                DetailState::Ready(JfSeriesDetail {
+                    series_id: "s1".to_string(),
+                    seasons: vec![JfSeason {
+                        id: "se1".to_string(),
+                        name: "Season 1".to_string(),
+                        index: 1,
+                        episodes: vec![episode_item("e1", 1), episode_item("e2", 2)],
+                        ..Default::default()
+                    }],
+                }),
+            );
+        }
+        // The source does not exist, so the live fetch is skipped and the
+        // cached detail answers with the full ordered queue.
+        let queue = store.queue_for("jf1", "e2", "S01E02 · Two");
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0].item_id, "e1");
+        assert_eq!(queue[1].item_id, "e2");
+        // An episode no cached detail knows falls back to the item itself.
+        let queue = store.queue_for("jf1", "m1", "Movie");
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].item_id, "m1");
+        assert_eq!(queue[0].title, "Movie");
     }
 }

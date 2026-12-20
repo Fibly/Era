@@ -297,7 +297,7 @@ fn resolve(shared: &Shared, request: &PlayRequest) -> Result<Resolved, String> {
                     live: candidate.live,
                 })
                 .collect();
-            let queue = client.queue_for(item_id, title);
+            let queue = shared.jellyfin.queue_for(source_id, item_id, title);
             let queue_index = queue.iter().position(|item| &item.item_id == item_id);
             let direct_play = candidates.first().is_some_and(|candidate| candidate.label == "direct");
             let report = ProgressTarget {
