@@ -620,6 +620,9 @@ fn load_candidate(
     if let Ok(mut probed) = shared.probed_source.lock() {
         probed.clear();
     }
+    if let Ok(mut subtitles) = shared.subtitles.lock() {
+        *subtitles = Default::default();
+    }
     let kind = formats::classify(&session.event_uri, None);
     if let Ok(mut provisional) = shared.kind.lock() {
         *provisional = kind;

@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Run the real publisher against a local release asset and an empty AUR mirror.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+export ARTIFACTS="$PWD/packaging/dist/arch"
+version=$(awk '$1=="pkgver" {print $3}' "$ARTIFACTS/aur/.SRCINFO")
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+export GITHUB_REF_NAME="v$version" AUR_USERNAME=Test AUR_EMAIL=test@example.invalid
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export HOME="$work" GIT_CONFIG_GLOBAL="$work/gitconfig" GIT_CONFIG_NOSYSTEM=1
+export GIT_ALLOW_PROTOCOL=file
+repo="$work/aur.git"
+git init --quiet --bare --initial-branch=master "$repo"
+git config --global url."$repo".insteadOf ssh://aur@aur.archlinux.org/moonshift-era-bin.git
+
+# The final argument to curl must match the URL in the published recipe.
+cat > "$work/curl" <<'CURL'
+#!/usr/bin/env bash
+set -euo pipefail
+url=${!#}
+asset=${url##*/}
+grep -Fq "::$url" "$ARTIFACTS/aur/.SRCINFO"
+cp "$ARTIFACTS/$asset" "$asset"
+if [[ ${CORRUPT:-} == 1 ]]; then printf 'corrupt' >> "$asset"; fi
+CURL
+chmod +x "$work/curl"
+export PATH="$work:$PATH"
+
+if CORRUPT=1 packaging/arch/publish-aur "$ARTIFACTS" > "$work/check" 2>&1; then
+    echo 'Accepted a corrupted release asset' >&2
+    exit 1
+fi
+if git -C "$repo" rev-parse --verify --quiet HEAD; then exit 1; fi
+packaging/arch/publish-aur "$ARTIFACTS"
+for file in PKGBUILD .SRCINFO; do
+    git -C "$repo" show "HEAD:$file" | cmp - "$ARTIFACTS/aur/$file"
+done
+packaging/arch/publish-aur "$ARTIFACTS"
+[[ $(git -C "$repo" rev-list --count HEAD) == 1 ]]
+
+# A late retry of this job must leave a newer release alone.
+git clone --quiet "$repo" "$work/newer"
+sed -i "s/pkgver = .*/pkgver = $version.1/" "$work/newer/.SRCINFO"
+git -C "$work/newer" -c user.name=Test -c user.email=test@example.invalid commit -qam 'Newer version'
+git -C "$work/newer" push --quiet
+packaging/arch/publish-aur "$ARTIFACTS"
+[[ $(git -C "$repo" rev-list --count HEAD) == 2 ]]

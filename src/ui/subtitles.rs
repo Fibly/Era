@@ -2,7 +2,7 @@
 //! cues positioned inside the video rect.
 
 use crate::settings::SubtitleStyle;
-use crate::state::Cue;
+use crate::state::Subtitles;
 use rust_glass::prelude::*;
 use std::sync::{Arc, Weak};
 
@@ -14,23 +14,22 @@ pub struct SubtitleUi {
 }
 
 impl SubtitleUi {
-    /// Draws `cue` over `video_area`. `enabled` mirrors the subtitles
-    /// setting; `fit` is the letterboxed video rect.
+    /// Draws the active cue over the letterboxed video rectangle.
     pub fn draw(
         &mut self,
         ctx: &mut Context,
-        cue: &Option<Cue>,
+        subtitles: &Subtitles,
         style: &SubtitleStyle,
-        enabled: bool,
         video_area: Rect,
         fit: Rect,
     ) {
-        let Some(cue) = cue else {
+        let Some(cue) = &subtitles.active else {
+            if let Some(old) = self.image.take() {
+                ctx.remove_image(old);
+                self.pixels = None;
+            }
             return;
         };
-        if !enabled {
-            return;
-        }
         let layer = ctx.layer(Id::new("subtitles"), Order::Content);
         if let Some(bitmap) = &cue.bitmap {
             let pixels = Arc::downgrade(&bitmap.rgba);
@@ -42,9 +41,9 @@ impl SubtitleUi {
                 let id = ctx.add_image(bitmap.width, bitmap.height, bitmap.rgba.to_vec());
                 self.image = Some(id);
             }
-            if cue.video_width > 0 && cue.video_height > 0 && fit.is_positive() {
-                let scale_x = fit.width() / cue.video_width as f32;
-                let scale_y = fit.height() / cue.video_height as f32;
+            if subtitles.video_width > 0 && subtitles.video_height > 0 && fit.is_positive() {
+                let scale_x = fit.width() / subtitles.video_width as f32;
+                let scale_y = fit.height() / subtitles.video_height as f32;
                 let r = Rect::from_min_size(
                     vec2(
                         fit.min.x + bitmap.x as f32 * scale_x,

@@ -9,7 +9,7 @@ use crate::state::{Shared, VideoFrame};
 #[cfg(target_os = "linux")]
 pub use crate::window_frame::window_frame_fit;
 use media_playback_engine::renderer::convert::{ChannelOrder, RgbaConfig, RgbaConverter};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::Arc;
 #[cfg(windows)]
 use windows::Win32::{
     Foundation::{HWND, RECT},
@@ -19,32 +19,6 @@ use windows::Win32::{
 /// Never upload more than this many pixels per row; 4K frames are downscaled
 /// before they reach the texture, which the GPU scales back up when drawn.
 const MAX_UPLOAD_WIDTH: u32 = 1920;
-
-/// Wakes the conversion thread when the engine produces a frame.
-#[derive(Default)]
-pub struct FrameWake {
-    pending: Mutex<bool>,
-    ready: Condvar,
-}
-
-impl FrameWake {
-    pub fn wake(&self) {
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        *pending = true;
-        self.ready.notify_one();
-    }
-
-    fn wait(&self) {
-        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        while !*pending {
-            pending = self
-                .ready
-                .wait(pending)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        *pending = false;
-    }
-}
 
 /// Starts the conversion thread.
 pub fn spawn_convert_thread(shared: Arc<Shared>) {
@@ -58,8 +32,7 @@ fn run(shared: &Shared) {
     let mut last_display = None;
     let mut cleared_for_audio = false;
 
-    loop {
-        shared.frame_wake.wait();
+    while shared.frame_wake.wait(None) {
         // Let Photon replace the pending frame while the library covers it.
         if shared.library_open.load(std::sync::atomic::Ordering::Acquire) {
             continue;

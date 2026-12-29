@@ -51,7 +51,6 @@ pub struct EraApp {
     time: PlayerTime,
     title: String,
     error: Option<String>,
-    cue: Option<crate::state::Cue>,
     pub(crate) visualizer: visualizer::Visualizer,
     toasts: Vec<toasts::Toast>,
     settings: crate::settings::Settings,
@@ -94,7 +93,6 @@ impl EraApp {
             time: PlayerTime::default(),
             title: String::new(),
             error: None,
-            cue: None,
             visualizer: Default::default(),
             toasts: Vec::new(),
             library_ui: library_page::LibraryUi::default(),
@@ -355,7 +353,6 @@ impl App for EraApp {
         self.title = crate::playback::current_title(&self.shared)
             .unwrap_or_else(|| crate::library::file_name(&source));
         self.error = self.shared.error.lock().ok().and_then(|error| error.clone());
-        self.cue = self.shared.cue.lock().ok().and_then(|cue| cue.clone());
         self.visualizer.sync(
             ctx,
             &self.shared,
@@ -420,14 +417,14 @@ impl App for EraApp {
             || ctx.popup_open(crate::ui::quick_settings_id())
             || ctx.popup_open(crate::ui::quick_language_id());
         let fit = self.draw_backdrop(ctx, video_area, menu_open);
-        self.subtitle_ui.draw(
-            ctx,
-            &self.cue,
-            &self.settings.subtitle_style,
-            self.shared.subtitles_enabled.load(Ordering::Acquire) && self.kind == MediaKind::Video,
-            video_area,
-            fit,
-        );
+        let subtitles = if self.kind == MediaKind::Video
+            && self.shared.subtitles_enabled.load(Ordering::Acquire)
+        {
+            self.shared.subtitles.lock().map(|state| state.clone()).unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        self.subtitle_ui.draw(ctx, &subtitles, &self.settings.subtitle_style, video_area, fit);
         if self.video.has_picture() && !menu_open {
             let toast_height = self.toasts.len() as f32 * toasts::ROW;
             self.video.zoom.draw_feedback(ctx, video_area, toast_height);

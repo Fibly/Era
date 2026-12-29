@@ -45,7 +45,7 @@ sudo pacman -S --needed base-devel git rust clang jq ffmpeg alsa-lib fontconfig 
   libx11 libxcursor libxi libxrandr libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader \
   libsecret shared-mime-info xdg-utils xdg-desktop-portal desktop-file-utils
 git clone https://github.com/moonshift-studio/Photon "../Video Rendering Pipeline"
-git -C "../Video Rendering Pipeline" fetch origin 641515957a0728acf56768531d4baa5cf38f505a
+git -C "../Video Rendering Pipeline" fetch origin 34e50b0c6c9a54fc7d3256dd4bb2029a3fc82f40
 git -C "../Video Rendering Pipeline" checkout --detach FETCH_HEAD
 scripts/linux test --release
 scripts/linux build --release
@@ -63,31 +63,48 @@ transparency and other compositions use Vulkan. Set
 The OCIO workaround matches the Windows build and rejects embedded profiles in the release binary.
 If you set `CARGO_TARGET_DIR`, pass the binary path to `packaging/arch/build`.
 
-To check frame reuse and rendered pixels and time 1080p uploads on your
-Vulkan driver, run the same extra tests as CI. Timings include waiting for
-the GPU and exclude decoding. They are reported without a speed threshold.
+### Test playback and responsiveness
+
+Run the checks for recycled buffers, rendered pixels and switching
+subtitle tracks mid-cue. The subtitle test generates a short video with
+two local SRT tracks using the FFmpeg command-line tool.
 
 ```sh
-scripts/linux test --release -- --ignored ui::video_layer::tests:: native_picture_survives --test-threads=1 --nocapture
+scripts/linux test --release -- --ignored ui::video_layer::tests:: native_picture_survives subtitle_events_follow --test-threads=1 --nocapture
 ```
 
-For a complete offscreen player frame from ready RGBA through presentation,
-run the following commands. The test uses 10 warmup and 50 timed frames.
-It excludes decode, window-system presentation and vsync. A software
-adapter may use native XRGB output. The playlist test creates 10,000
-temporary files and reports UI work and completed frames separately.
+Use the same adapter and build profile when comparing runs. The render
+test starts with an opaque 1080p RGBA frame and waits for offscreen
+completion. It excludes decoding, the compositor and vsync. There are ten
+warmup and fifty timed frames per scene. On a software adapter the native
+scene can use direct XRGB output. To measure the Vulkan path instead, set
+`ERA_DISABLE_SOFTWARE_PRESENT=1`.
 
 ```sh
 for scene in native scaled window controls subtitles; do
   ERA_BENCH_SCENE=$scene scripts/linux test --release -- --ignored measure_1080p_render --nocapture
 done
 scripts/linux test --release -- --ignored measure_playlist_menu --nocapture
+scripts/linux test --release -- --ignored measure_episode_scroll measure_library_progress \
+  measure_browsing_snapshot measure_volume_updates --test-threads=1 --nocapture
 ```
+
+The playlist test creates 10,000 temporary files and times UI work and
+completed frames separately. The episode test measures layout and scrolling
+for 10,000 rows with alternating heights. The library and Jellyfin tests
+use synthetic in-memory data. The volume test measures both per-edit time
+and the burst through the final save. It reloads the file to verify the result.
+No benchmark contacts an online service or requires an account.
+
+### Build the package
 
 Run the packaging step as a regular user. It uses `makepkg` twice, compares
 both packaged binaries with the tested executable, and writes the download,
 its checksum and the AUR files under `packaging/dist/arch`. The second build
-uses a local copy of the future release download. No upload is needed.
+uses a local copy of the future release download. Run `packaging/arch/test-publish`
+to verify the publisher offline against a temporary Git repository. It checks
+corruption, a first push, a duplicate retry and an older tag. No AUR account
+or upload is needed.
 
 ## Release setup
 

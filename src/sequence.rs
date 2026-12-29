@@ -248,8 +248,8 @@ fn start(shared: &Arc<Shared>, path: &Path, paths: Vec<PathBuf>, id: u64) -> Res
     shared.preview.clear();
     shared.set_error(None);
     shared.library_open.store(false, Ordering::Release);
-    if let Ok(mut cue) = shared.cue.lock() {
-        *cue = None;
+    if let Ok(mut subtitles) = shared.subtitles.lock() {
+        *subtitles = Default::default();
     }
     if let Ok(mut kind) = shared.kind.lock() {
         *kind = MediaKind::Video;

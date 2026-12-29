@@ -151,7 +151,7 @@ the same revision with [shared decoded frames](https://github.com/moonshift-stud
 From the Era directory in PowerShell run
 
 ```powershell
-git -C "../Video Rendering Pipeline" fetch origin 641515957a0728acf56768531d4baa5cf38f505a
+git -C "../Video Rendering Pipeline" fetch origin 34e50b0c6c9a54fc7d3256dd4bb2029a3fc82f40
 git -C "../Video Rendering Pipeline" checkout --detach FETCH_HEAD
 ./scripts/build-player.ps1
 ```
@@ -177,6 +177,13 @@ native-size fullscreen picture without overlays goes straight to the
 output without a second filtering or dithering pass. Plain Windows Cargo
 builds use the upstream renderer. Run `./scripts/build-player.ps1 -Test`
 to test the installer’s renderer and frame handoff without signing.
+
+Both Windows and Arch use the same playback command queue, cached
+library views, background artwork decoding and keyboard navigation for
+long lists. Changes to settings take effect immediately and are saved in
+batches. Closing the player flushes pending edits. Photon sends subtitles
+at cue boundaries and starts the output stream when it receives audio.
+Windows can start in silent mode when no default audio device exists.
 
 The binary lands at `target/release/era.exe`. Run `cargo test` for the unit
 tests (format classification, playlist naming, and the aspect-lock math).

@@ -1,7 +1,7 @@
 //! Time complete player frames, including the upload and GPU completion.
 //! The decoded picture is prepared outside the timer. No vsync or window.
 use super::*;
-use crate::state::{Cue, VideoFrame};
+use crate::state::VideoFrame;
 
 const WIDTH: u32 = 1920;
 const HEIGHT: u32 = 1080;
@@ -35,12 +35,11 @@ fn measure_1080p_render() {
     shared.time.lock().unwrap().duration = 120.0;
     if scene == "subtitles" {
         shared.subtitles_enabled.store(true, Ordering::Release);
-        *shared.cue.lock().unwrap() = Some(Cue {
-            text: "The quick brown fox jumps over the lazy dog.".into(),
-            bitmap: None,
-            video_width: WIDTH,
-            video_height: HEIGHT,
-        });
+        shared.subtitles.lock().unwrap().active = Some(Arc::new(
+            media_playback_engine::events::SubtitleCue::text(
+                0, 120_000_000, "The quick brown fox jumps over the lazy dog.",
+            ),
+        ));
     }
     let mut app = EraApp::new(shared.clone());
     let mut head = Headless::new(w, h, 1.0).unwrap();

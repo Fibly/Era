@@ -77,7 +77,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: moonshift-studio/Photon
-          ref: 641515957a0728acf56768531d4baa5cf38f505a
+          ref: 34e50b0c6c9a54fc7d3256dd4bb2029a3fc82f40
           path: Video Rendering Pipeline
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -135,7 +135,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: moonshift-studio/Photon
-          ref: 641515957a0728acf56768531d4baa5cf38f505a
+          ref: 34e50b0c6c9a54fc7d3256dd4bb2029a3fc82f40
           path: Video Rendering Pipeline
 
       - name: Checkout deploy (installer)

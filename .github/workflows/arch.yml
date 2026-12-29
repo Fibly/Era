@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: moonshift-studio/Photon
-          ref: 641515957a0728acf56768531d4baa5cf38f505a
+          ref: 34e50b0c6c9a54fc7d3256dd4bb2029a3fc82f40
           path: Video Rendering Pipeline
           persist-credentials: false
       - name: Test, build and package as an unprivileged user
@@ -48,9 +48,10 @@ jobs:
           runuser -u builder -- ffmpeg -nostdin -loglevel error -f lavfi \
             -i testsrc2=size=640x360:rate=24:duration=4 -c:v mpeg4 "$runtime/seek.mp4"
           export ERA_BENCH_VIDEO="$runtime/seek.mp4"
-          "${tests[@]}" -- --ignored seek_burst_selects --test-threads=1
+          "${tests[@]}" -- --ignored seek_burst_selects subtitle_events_follow --test-threads=1
           runuser -u builder -- scripts/linux build --release
           runuser -u builder -- packaging/arch/build
+          runuser -u builder -- packaging/arch/test-publish
       - name: Check installation, reinstallation and removal in this container
         working-directory: Era
         run: |

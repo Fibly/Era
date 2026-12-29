@@ -173,9 +173,11 @@ pub fn spawn_online_metadata_worker(shared: Arc<crate::state::Shared>) {
     std::thread::spawn(move || {
         let Ok(agent) = build_agent() else { return };
         let mut attempts: HashMap<String, (u8, Instant)> = HashMap::new();
-        let mut idle = None;
-        loop {
+        let mut delay = Some(Duration::ZERO);
+        while shared.library.online_wake.wait(delay) {
+            // Preserve provider rate limiting even when the library changes.
             std::thread::sleep(Duration::from_millis(700));
+            delay = None;
             let metadata = shared.settings.get().metadata;
             if !metadata.enabled {
                 continue;
@@ -193,22 +195,13 @@ pub fn spawn_online_metadata_worker(shared: Arc<crate::state::Shared>) {
                 metadata.language.hash(&mut hasher);
                 hasher.finish()
             };
-            let version = shared.library.version();
-            // A stable library with no tasks needs no repeated title or
-            // episode parsing. Changes to settings and content bypass this.
-            if let Some((seen, previous, since)) = idle
-                && (seen, previous) == (version, config)
-                && Instant::now().duration_since(since) < RETRY_AFTER
-            {
-                continue;
-            }
             let tasks = shared.library.metadata_tasks();
             let task = pick_task(tasks, !tmdb_key.is_empty(), !omdb_key.is_empty(), config, &attempts);
             let Some(task) = task else {
-                idle = Some((version, config, Instant::now()));
+                delay = (!attempts.is_empty()).then_some(RETRY_AFTER);
                 continue;
             };
-            idle = None;
+            delay = Some(Duration::ZERO);
             let key = attempt_key(&task, config);
             let (count, _) = attempts.get(&key).copied().unwrap_or((0, Instant::now()));
             attempts.insert(key.clone(), (count.saturating_add(1), Instant::now()));

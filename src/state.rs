@@ -101,28 +101,78 @@ impl VideoInbox {
     }
 }
 
-/// A decoded subtitle cue, mirrored from the engine.
-#[derive(Clone, PartialEq)]
-pub struct Cue {
-    pub text: String,
-    pub bitmap: Option<CueBitmap>,
+/// Photon owns cue timing. Bitmap coordinates refer to the original
+/// dimensions, before aspect correction or texture downsampling.
+#[derive(Clone, Default)]
+pub struct Subtitles {
+    pub active: Option<Arc<media_playback_engine::events::SubtitleCue>>,
     pub video_width: u32,
     pub video_height: u32,
-}
-
-#[derive(Clone, PartialEq)]
-pub struct CueBitmap {
-    pub rgba: Arc<[u8]>,
-    pub width: u32,
-    pub height: u32,
-    pub x: u32,
-    pub y: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct PlayerTime {
     pub position: f64,
     pub duration: f64,
+}
+
+/// A single worker only needs to know that something changed. Remember
+/// notifications arriving during work and wake a parked worker on close.
+#[derive(Default)]
+pub struct WorkerSignal {
+    state: Mutex<Signal>,
+    ready: Condvar,
+}
+
+#[derive(Default, PartialEq)]
+enum Signal {
+    #[default]
+    Idle,
+    Pending,
+    Closed,
+}
+
+impl WorkerSignal {
+    pub fn wake(&self) {
+        if let Ok(mut state) = self.state.lock()
+            && *state == Signal::Idle
+        {
+            *state = Signal::Pending;
+            self.ready.notify_one();
+        }
+    }
+
+    pub fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            *state = Signal::Closed;
+            self.ready.notify_one();
+        }
+    }
+
+    /// Return false on shutdown. A timeout lets metadata retry failed
+    /// probes and the playback clock advance without polling idle players.
+    pub fn wait(&self, timeout: Option<std::time::Duration>) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        let idle = |signal: &mut Signal| *signal == Signal::Idle;
+        let waiting = match timeout {
+            Some(limit) => self
+                .ready
+                .wait_timeout_while(state, limit, idle)
+                .map(|v| v.0)
+                .ok(),
+            None => self.ready.wait_while(state, idle).ok(),
+        };
+        let Some(mut state) = waiting else {
+            return false;
+        };
+        if *state == Signal::Closed {
+            return false;
+        }
+        *state = Signal::Idle;
+        true
+    }
 }
 
 /// A decoded scrubber-hover thumbnail.
@@ -138,6 +188,7 @@ pub struct PreviewFrame {
 /// pointer doesn't queue the same thumbnail every time the UI draws.
 #[derive(Default)]
 struct PreviewState {
+    closed: bool,
     target: Option<(String, f64)>,
     pending: bool,
     result: Option<PreviewFrame>,
@@ -152,10 +203,8 @@ pub struct PreviewChannel {
 impl PreviewChannel {
     pub fn request(&self, source: &str, seconds: f64) {
         let Ok(mut state) = self.state.lock() else { return };
-        if let Some((current, at)) = &state.target {
-            if current == source && *at == seconds {
-                return;
-            }
+        if state.closed || state.target.as_ref().is_some_and(|(current, at)| current == source && *at == seconds) {
+            return;
         }
         // Keep the bubble open while the next thumbnail for this file decodes.
         if !matches!(&state.target, Some((current, _)) if current == source) {
@@ -168,7 +217,7 @@ impl PreviewChannel {
 
     pub fn wait_for_request(&self) -> Option<(String, f64)> {
         let state = self.state.lock().ok()?;
-        let mut state = self.ready.wait_while(state, |s| !s.pending).ok()?;
+        let mut state = self.ready.wait_while(state, |s| !s.pending && !s.closed).ok()?;
         state.pending = false;
         state.target.clone()
     }
@@ -190,7 +239,14 @@ impl PreviewChannel {
 
     pub fn clear(&self) {
         if let Ok(mut state) = self.state.lock() {
-            *state = PreviewState::default();
+            *state = PreviewState { closed: state.closed, ..Default::default() };
+        }
+    }
+
+    pub fn close(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            *state = PreviewState { closed: true, ..Default::default() };
+            self.ready.notify_one();
         }
     }
 }
@@ -205,14 +261,15 @@ pub struct Shared {
     /// thread.
     pub slot: media_playback_engine::renderer::LatestFrameSlot,
     /// Wakes the conversion thread when the engine produces a frame.
-    pub frame_wake: Arc<crate::video::FrameWake>,
+    pub frame_wake: Arc<WorkerSignal>,
+    pub time_wake: WorkerSignal,
     pub waker: Mutex<Option<Waker>>,
     pub toasts: Mutex<Vec<Toast>>,
     pub video: VideoInbox,
     pub sequence: crate::sequence::Player,
     pub pending_fit: Mutex<Option<(f64, f64)>>,
     pub monitor: Mutex<media_playback_engine::audio::OutputMonitor>,
-    pub cue: Mutex<Option<Cue>>,
+    pub subtitles: Mutex<Subtitles>,
     pub time: Mutex<PlayerTime>,
     pub playing: AtomicBool,
     pub kind: Mutex<MediaKind>,
@@ -303,13 +360,14 @@ impl Shared {
             shutdown: Mutex::new(None),
             slot: wiring.slot,
             frame_wake: wiring.frame_wake,
+            time_wake: WorkerSignal::default(),
             waker: Mutex::new(None),
             toasts: Mutex::new(Vec::new()),
             video: VideoInbox::default(),
             sequence: Default::default(),
             pending_fit: Mutex::new(None),
             monitor: Mutex::new(wiring.monitor),
-            cue: Mutex::new(None),
+            subtitles: Mutex::default(),
             time: Mutex::new(PlayerTime::default()),
             playing: AtomicBool::new(false),
             kind: Mutex::new(MediaKind::Video),
@@ -423,6 +481,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn worker_notifications_coalesce_and_stop_is_final() {
+        let signal = WorkerSignal::default();
+        signal.wake();
+        signal.wake();
+        assert!(signal.wait(None));
+        assert!(*signal.state.lock().unwrap() == Signal::Idle);
+        assert!(signal.wait(Some(std::time::Duration::ZERO)));
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| signal.wait(None));
+            signal.close();
+            assert!(!waiter.join().unwrap());
+        });
+        signal.wake();
+        assert!(!signal.wait(None));
+    }
+
+    #[test]
     fn previews_deduplicate_and_reject_late_results() {
         let channel = PreviewChannel::default();
         let frame = |seconds| PreviewFrame { seconds, rgba: Arc::new(vec![0; 4]), width: 1, height: 1 };
@@ -443,6 +518,10 @@ mod tests {
         channel.clear();
         channel.publish("video", frame(3.0), &|| panic!("late wake"));
         assert!(channel.peek().is_none());
+        channel.close();
+        channel.clear();
+        channel.request("other", 4.0);
+        assert!(channel.wait_for_request().is_none());
     }
 
     #[test]

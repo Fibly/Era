@@ -45,6 +45,7 @@ impl MetadataPanel {
             SettingsRow::new("Fetch posters, ratings, cast and episode details").show(ui, |ui| {
                 if compact::switch(ui, &mut enabled).changed() {
                     shared.settings.update(|settings| settings.metadata.enabled = enabled);
+                    shared.library.online_wake.wake();
                     shared.bump_settings();
                 }
             });
@@ -70,6 +71,7 @@ impl MetadataPanel {
             if response.changed() {
                 let key = crate::sources::Secret::new(self.tmdb.trim());
                 shared.settings.update(|settings| settings.metadata.tmdb_api_key = key);
+                shared.library.online_wake.wake();
                 shared.bump_settings();
             }
             if custom_tmdb {
@@ -90,6 +92,7 @@ impl MetadataPanel {
             if response.changed() {
                 let key = crate::sources::Secret::new(self.omdb.trim());
                 shared.settings.update(|settings| settings.metadata.omdb_api_key = key);
+                shared.library.online_wake.wake();
                 shared.bump_settings();
             }
             ui.caption("OMDb API keys are stored encrypted on this device.");

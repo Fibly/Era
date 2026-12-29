@@ -308,6 +308,8 @@ pub struct LibraryStore {
     saving: Mutex<()>,
     pending_progress: AtomicBool,
     progress_version: AtomicU64,
+    pub(crate) probe_wake: crate::state::WorkerSignal,
+    pub(crate) online_wake: crate::state::WorkerSignal,
     version: AtomicU64,
 }
 
@@ -345,6 +347,8 @@ impl LibraryStore {
             saving: Mutex::new(()),
             pending_progress: AtomicBool::new(false),
             progress_version: AtomicU64::new(0),
+            probe_wake: Default::default(),
+            online_wake: Default::default(),
             version: AtomicU64::new(0),
         };
         if changed {
@@ -433,6 +437,8 @@ impl LibraryStore {
 
     fn bump(&self) {
         self.version.fetch_add(1, Ordering::Release);
+        self.probe_wake.wake();
+        self.online_wake.wake();
     }
 
     /// Where downloaded online artwork is cached.
@@ -440,7 +446,7 @@ impl LibraryStore {
         self.art_dir.clone()
     }
 
-    /// The whole tree as the page draws it, without progress (queried live).
+    /// The whole tree as the page draws it. Progress has a separate revision.
     pub fn view(&self) -> LibraryView {
         let state = self.state.lock().ok();
         let Some(state) = state else { return LibraryView::default() };
@@ -1590,26 +1596,22 @@ pub fn spawn_metadata_worker(shared: std::sync::Arc<crate::state::Shared>) {
         let mut attempts = HashMap::new();
         let mut cursor = ProbeCursor::default();
         let mut pass_version = shared.library.version();
-        let mut idle: Option<(u64, Instant)> = None;
-        loop {
+        let mut delay = Duration::ZERO;
+        while shared.library.probe_wake.wait(Some(delay)) {
+            // Keep the per-file throttle even during a burst of edits.
             std::thread::sleep(Duration::from_millis(400));
-            // Check the in-memory version frequently, but don't stat every
-            // video and thumbnail on disk each tick once the queue is empty.
             let version = shared.library.version();
-            if let Some((seen, since)) = idle
-                && seen == version && since.elapsed() < PROBE_RETRY
-            {
-                continue;
-            }
+            delay = Duration::ZERO;
             let Some(task) = shared.library.next_probe(&mut cursor, &attempts) else {
                 // Folder edits can move an item before the cursor. Give it
                 // another pass before idling when the tree has changed.
                 cursor = ProbeCursor::default();
-                idle = (pass_version == version).then(|| (version, Instant::now()));
+                if pass_version == version {
+                    delay = PROBE_RETRY;
+                }
                 pass_version = version;
                 continue;
             };
-            idle = None;
             let attempt = attempts.entry(task.path.clone()).or_insert((0, Instant::now()));
             *attempt = (attempt.0 + 1, Instant::now());
             let mtime = task.mtime;
