@@ -146,10 +146,13 @@ For Arch Linux use the [Linux build wrapper](packaging/arch/README.md#build-loca
 You need Rust 1.90+ (the project pins a recent stable toolchain), a GPU with
 Vulkan or DirectX 12, FFmpeg development libraries for the `ffmpeg-next`
 crate, and LLVM for bindgen. Check out [Photon](https://github.com/moonshift-studio/Photon)
-as a sibling folder named `Video Rendering Pipeline`. The player needs a version
-with `prime_video` and `RgbaConverter::recycle_buffer`. From the Era directory in PowerShell run
+as a sibling folder named `Video Rendering Pipeline`. Windows and Arch use
+the same revision with [shared decoded frames](https://github.com/moonshift-studio/Photon/pull/6).
+From the Era directory in PowerShell run
 
-```
+```powershell
+git -C "../Video Rendering Pipeline" fetch origin a29b9467f6bcb2c66cdfffc20a77ab54ba54a9d9
+git -C "../Video Rendering Pipeline" checkout --detach FETCH_HEAD
 ./scripts/build-player.ps1
 ```
 

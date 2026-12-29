@@ -1956,6 +1956,7 @@ name = "media_playback_engine"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "bytes",
  "cpal",
  "crossbeam-channel",
  "ffmpeg-next",

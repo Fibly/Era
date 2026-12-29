@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 rust-glass = "0.4"
-media_playback_engine = { path = "../Video Rendering Pipeline", features = ["ffmpeg", "audio", "http-cache"] }
+media_playback_engine = { path = "../Video Rendering Pipeline", features = ["shared-frames", "audio", "http-cache"] }
 ffmpeg-next = "9.1"
 image = { version = "0.25", default-features = false, features = ["png", "ico", "jpeg", "webp", "tiff", "bmp", "tga", "exr"] }
 zeno = "0.3"
