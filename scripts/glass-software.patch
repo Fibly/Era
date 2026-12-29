@@ -1,0 +1,209 @@
+--- a/src/gpu/mod.rs
++++ b/src/gpu/mod.rs
+@@ -755,4 +755,6 @@
+     // Number of initialized mip levels for each streamed image.
+     streams: HashMap<u32, u32>,
++    software: bool,
++    deferred: Option<crate::context::ImageUpload>,
+     glass_pipe: wgpu::RenderPipeline,
+     half_pipe: wgpu::RenderPipeline,
+@@ -1076,4 +1078,6 @@
+             native_pipe,
+             streams: HashMap::new(),
++            software: gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu,
++            deferred: None,
+             glass_pipe,
+             half_pipe,
+@@ -1168,4 +1172,49 @@
+     }
+
++    /// Offer the sole, unscaled picture to a CPU adapter's native output.
++    /// Keep its pixels until superseded. If the next frame adds controls or
++    /// changes size while paused, upload it in its original ID order.
++    pub(crate) fn software_frame(
++        &mut self,
++        ctx: &mut crate::context::Context,
++        (w, h): (u32, u32),
++        present: impl FnOnce(&[u8]) -> bool,
++    ) -> bool {
++        if !self.software { return false; }
++        if let Some(old) = self.deferred.take() {
++            if ctx.removed_images.contains(&old.id) {
++                debug_assert_eq!(old.id.0, self.next_image);
++                self.next_image += 1;
++                Self::recycle_upload(old);
++            } else {
++                ctx.uploads.insert(0, old);
++            }
++        }
++        let [upload] = ctx.uploads.as_slice() else { return false };
++        if upload.recycle.is_none() || (upload.w, upload.h) != (w, h)
++            || Self::full_frame(&ctx.paint.data, w, h) != Some(upload.id)
++            || !present(&upload.rgba)
++        {
++            return false;
++        }
++        self.deferred = ctx.uploads.pop();
++        self.damage.valid = false;
++        self.frame_stats = FrameStats {
++            shapes: 1, redrawn_px: u64::from(w) * u64::from(h),
++            quality: ctx.paint.data.quality, ..Default::default()
++        };
++        true
++    }
++
++    fn recycle_upload(upload: crate::context::ImageUpload) {
++        // Keep at most one video-sized buffer, never an oversized EXR.
++        if let Some(recycle) = upload.recycle
++            && upload.rgba.capacity() <= 1920 * 1080 * 4
++            && let Ok(mut slot) = recycle.lock()
++        {
++            *slot = Some(upload.rgba);
++        }
++    }
++
+     pub(crate) fn sync_images(&mut self, ctx: &mut crate::context::Context) {
+         for upload in ctx.uploads.drain(..) {
+@@ -1181,11 +1230,5 @@
+             debug_assert_eq!(id, upload.id);
+             // write_texture has copied the source by the time it returns.
+-            // Keep at most one video-sized buffer, never an oversized EXR.
+-            if let Some(recycle) = upload.recycle
+-                && upload.rgba.capacity() <= 1920 * 1080 * 4
+-                && let Ok(mut slot) = recycle.lock()
+-            {
+-                *slot = Some(upload.rgba);
+-            }
++            Self::recycle_upload(upload);
+         }
+         for id in ctx.removed_images.drain(..) {
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -87,4 +87,13 @@
+ }
+
++/// Destination for a native-size image on a software adapter. The
++/// offscreen host uses the same XRGB format as a Linux window surface.
++pub enum SoftwareTarget<'a> {
++    /// Present to the native window.
++    Window(&'a Arc<Window>),
++    /// Fill the offscreen host's XRGB buffer.
++    Xrgb(&'a mut Vec<u32>),
++}
++
+ /// Your application. [`run`] calls it to draw each frame.
+ pub trait App {
+@@ -106,4 +115,8 @@
+     /// itself, through `winit::raw_window_handle::HasWindowHandle`.
+     fn window_created(&mut self, _window: &Arc<Window>) {}
++    /// Return false to fall back to normal rendering for this frame.
++    fn software_frame(&mut self, _target: SoftwareTarget<'_>, _size: (u32, u32), _rgba: &[u8]) -> bool {
++        false
++    }
+ }
+
+@@ -398,30 +411,36 @@
+         self.info.ui_ms = smooth(self.info.ui_ms, ui_ms);
+
++        let mut enc = Instant::now();
++        let direct = live.renderer.software_frame(&mut self.ctx, (width, height), |pixels| {
++            self.app.software_frame(SoftwareTarget::Window(&live.window), (width, height), pixels)
++        });
+         live.renderer.sync_images(&mut self.ctx);
+         live.renderer.upload_atlas(&mut self.ctx.text);
+
+-        use wgpu::CurrentSurfaceTexture as C;
+-        let frame = match live.surface.get_current_texture() {
+-            C::Success(t) => t,
+-            C::Suboptimal(t) => {
+-                // Use it now, reconfigure on the next frame.
+-                live.config.width = 0;
+-                t
+-            }
+-            C::Outdated | C::Lost => {
+-                live.surface.configure(&live.gpu.device, &live.config);
+-                self.redraw = true;
+-                return;
+-            }
+-            _ => {
+-                self.redraw = !live.window.is_minimized().unwrap_or(false);
+-                return;
+-            }
+-        };
+-        let enc = Instant::now();
+-        let view = frame.texture.create_view(&Default::default());
+-        live.renderer.render(&self.ctx.paint.data, &view, width, height);
+-        live.window.pre_present_notify();
+-        live.gpu.queue.present(frame);
++        if !direct {
++            use wgpu::CurrentSurfaceTexture as C;
++            let frame = match live.surface.get_current_texture() {
++                C::Success(t) => t,
++                C::Suboptimal(t) => {
++                    // Use it now, reconfigure on the next frame.
++                    live.config.width = 0;
++                    t
++                }
++                C::Outdated | C::Lost => {
++                    live.surface.configure(&live.gpu.device, &live.config);
++                    self.redraw = true;
++                    return;
++                }
++                _ => {
++                    self.redraw = !live.window.is_minimized().unwrap_or(false);
++                    return;
++                }
++            };
++            enc = Instant::now();
++            let view = frame.texture.create_view(&Default::default());
++            live.renderer.render(&self.ctx.paint.data, &view, width, height);
++            live.window.pre_present_notify();
++            live.gpu.queue.present(frame);
++        }
+         let encode_ms = enc.elapsed().as_secs_f32() * 1000.0;
+         self.info.encode_ms = smooth(self.info.encode_ms, encode_ms);
+--- a/src/headless.rs
++++ b/src/headless.rs
+@@ -16,4 +16,6 @@
+     gpu: Gpu,
+     renderer: Renderer,
++    software_pixels: Vec<u32>,
++    direct: bool,
+     target: wgpu::Texture,
+     view: wgpu::TextureView,
+@@ -54,4 +56,6 @@
+             gpu,
+             renderer,
++            software_pixels: Vec::new(),
++            direct: false,
+             view: target.create_view(&Default::default()),
+             target,
+@@ -81,10 +85,14 @@
+         run_ui(&mut self.ctx, app, &self.info, size, self.ppp, self.time, events);
+         self.info.ui_ms = t0.elapsed().as_secs_f32() * 1000.0;
++        let t1 = std::time::Instant::now();
++        self.direct = self.renderer.software_frame(&mut self.ctx, self.size, |pixels| {
++            app.software_frame(crate::app::SoftwareTarget::Xrgb(&mut self.software_pixels), self.size, pixels)
++        });
+         self.renderer.sync_images(&mut self.ctx);
+         self.renderer.upload_atlas(&mut self.ctx.text);
+
+-        let view = &self.view;
+-        let t1 = std::time::Instant::now();
+-        self.renderer.render(&self.ctx.paint.data, view, self.size.0, self.size.1);
++        if !self.direct {
++            self.renderer.render(&self.ctx.paint.data, &self.view, self.size.0, self.size.1);
++        }
+         self.info.encode_ms = t1.elapsed().as_secs_f32() * 1000.0;
+         let _ = self.gpu.device.poll(wgpu::PollType::wait_indefinitely());
+@@ -139,4 +147,10 @@
+     /// bits per channel.
+     pub fn pixels(&self) -> Vec<u8> {
++        if self.direct {
++            return self.software_pixels.iter().flat_map(|p| {
++                let [_, r, g, b] = p.to_be_bytes();
++                [r, g, b, 255]
++            }).collect();
++        }
+         let (w, h) = self.size;
+         let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);

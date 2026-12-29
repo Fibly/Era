@@ -44,7 +44,11 @@ jobs:
                  CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
                  scripts/linux test --release)
           "${tests[@]}"
-          "${tests[@]}" -- --ignored ui::video_layer::tests:: --test-threads=1 --nocapture
+          "${tests[@]}" -- --ignored ui::video_layer::tests:: native_picture_survives --test-threads=1 --nocapture
+          runuser -u builder -- ffmpeg -nostdin -loglevel error -f lavfi \
+            -i testsrc2=size=640x360:rate=24:duration=4 -c:v mpeg4 "$runtime/seek.mp4"
+          export ERA_BENCH_VIDEO="$runtime/seek.mp4"
+          "${tests[@]}" -- --ignored seek_burst_selects --test-threads=1
           runuser -u builder -- scripts/linux build --release
           runuser -u builder -- packaging/arch/build
       - name: Check installation, reinstallation and removal in this container

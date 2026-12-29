@@ -155,3 +155,55 @@ fn measure_playlist_menu() {
     }
     player::shutdown(&shared);
 }
+
+#[test]
+#[ignore = "Requires a graphics adapter"]
+fn native_picture_survives_pause_overlays_transparency_and_clear() {
+    let shared = Arc::new(Shared::new(None));
+    let mut app = EraApp::new(shared.clone());
+    let mut head = Headless::new(640, 360, 1.0).unwrap();
+    head.ctx.clear_color = Color::BLACK;
+    crate::window_frame::set_fullscreen_layout(true);
+    let show = |color: [u8; 4]| {
+        shared.video.push(
+            VideoFrame {
+                width: 640,
+                height: 360,
+                rgba: color.repeat(640 * 360),
+            },
+            &|| {},
+        );
+    };
+    for color in [[23, 51, 207, 255], [205, 78, 33, 255]] {
+        show(color);
+        head.step(&mut app, 0.016, &[]);
+        // Native-size opaque output must cover the border, without dithering.
+        assert!(head.pixels().chunks_exact(4).all(|p| p == color));
+        head.step(&mut app, 0.016, &[]);
+        assert!(head.pixels().chunks_exact(4).all(|p| p == color));
+    }
+    // A new image in the UI and a paused frame must still get the right IDs.
+    let icon = head.ctx.add_image(1, 1, vec![0xff; 4]);
+    head.step(&mut app, 0.016, &[Event::PointerMoved(vec2(35.0, 70.0))]);
+    assert!(app.controls_visible);
+    let pixels = head.pixels();
+    let top = (35 * 640 + 80) * 4;
+    for (actual, expected) in pixels[top..top + 4].iter().zip([205, 78, 33, 255]) {
+        assert!(actual.abs_diff(expected) <= 1);
+    }
+    head.ctx.remove_image(icon);
+    head.step(&mut app, CONTROLS_IDLE + 1.0, &[Event::PointerLeft]);
+    head.settle(&mut app, 1.0);
+    show([255, 0, 0, 128]);
+    head.step(&mut app, 0.016, &[]);
+    let pixels = head.pixels();
+    assert_eq!(&pixels[top..top + 4], &[128, 0, 0, 255]);
+    show([255, 255, 255, 255]);
+    head.step(&mut app, 0.016, &[]);
+    shared.video.clear(&|| {});
+    head.step(&mut app, 0.016, &[]);
+    assert!(!app.video.has_picture());
+    assert_ne!(&head.pixels()[top..top + 4], &[255, 255, 255, 255]);
+    crate::window_frame::set_fullscreen_layout(false);
+    player::shutdown(&shared);
+}

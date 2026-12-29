@@ -2,6 +2,7 @@
 # grading and LUT optimizers parse a built-in raw profile just to build a
 # Range op. Range uses no color spaces or roles, so an empty Config suffices.
 # Use a local Cargo path override, leaving the registry and lockfile intact.
+param([switch]$Test)
 $ErrorActionPreference = "Stop"
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
@@ -37,6 +38,17 @@ try {
     }
     $configPath = Join-Path $target 'external-only.toml'
     [IO.File]::WriteAllText($configPath, $override)
+    if ($Test) {
+        # Exercise the patched renderer and Windows first-picture code with
+        # exactly the same dependency overrides as the installer.
+        $previousFlags = $env:RUSTFLAGS
+        try {
+            $env:RUSTFLAGS = "$previousFlags --cfg era_stream_uploads"
+            cargo --config $configPath test --locked --bin era -- --test-threads=1
+            if ($LASTEXITCODE -ne 0) { throw 'Era tests failed.' }
+        } finally { $env:RUSTFLAGS = $previousFlags }
+        return
+    }
     # The local renderer supports the initial picture and frame recycling.
     cargo --config $configPath rustc --locked --release --bin era -- --cfg era_stream_uploads
     if ($LASTEXITCODE -ne 0) { throw 'Era build failed.' }

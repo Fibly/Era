@@ -28,6 +28,8 @@ pub struct EraApp {
     first_paint: Option<crate::video::first_picture::Opening>,
     #[cfg(era_stream_uploads)]
     presentation: crate::video::first_picture::PresentationWarmup,
+    #[cfg(target_os = "linux")]
+    software: crate::software::Software,
     video: video_layer::VideoLayer,
     subtitle_ui: subtitles::SubtitleUi,
     preview_ui: seek_preview::PreviewUi,
@@ -71,6 +73,8 @@ impl EraApp {
             first_paint: None,
             #[cfg(era_stream_uploads)]
             presentation: Default::default(),
+            #[cfg(target_os = "linux")]
+            software: Default::default(),
             video: video_layer::VideoLayer::default(),
             subtitle_ui: subtitles::SubtitleUi::default(),
             preview_ui: seek_preview::PreviewUi::default(),
@@ -185,8 +189,11 @@ impl EraApp {
             } else {
                 Color::BLACK
             };
+            let needs_fill = ctx.clear_color != backdrop;
             let mut painter = ctx.background();
-            painter.fill(video_area.expand(64.0), 0.0, backdrop);
+            if needs_fill {
+                painter.fill(video_area.expand(64.0), 0.0, backdrop);
+            }
             self.video.draw(&mut painter, video_area, fit);
         };
         if self.kind == MediaKind::Audio {
@@ -226,6 +233,11 @@ impl App for EraApp {
     #[cfg(target_os = "linux")]
     fn window_created(&mut self, window: &Arc<rust_glass::winit::window::Window>) {
         crate::window_frame::attach(window);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn software_frame(&mut self, target: rust_glass::app::SoftwareTarget<'_>, size: (u32, u32), rgba: &[u8]) -> bool {
+        self.software.present(target, size, rgba)
     }
 
     #[cfg(windows)]

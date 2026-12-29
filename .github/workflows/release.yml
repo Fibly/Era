@@ -95,6 +95,10 @@ jobs:
           $env:PKG_CONFIG_PATH = "$env:VCPKG_ROOT\installed\x64-windows\lib\pkgconfig;$env:VCPKG_ROOT\installed\x64-windows\share\pkgconfig"
           $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
           cargo check --locked --tests
+          if ($LASTEXITCODE -ne 0) { throw 'Windows developer build failed.' }
+          $env:PATH = "$env:VCPKG_ROOT\installed\x64-windows\bin;$env:PATH"
+          $env:CARGO_PROFILE_TEST_DEBUG = '0'
+          ./scripts/build-player.ps1 -Test
 
   release:
     if: github.ref_type == 'tag'

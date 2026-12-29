@@ -17,6 +17,9 @@ mod playback;
 mod player;
 mod sequence;
 mod settings;
+#[cfg(target_os = "linux")]
+#[path = "linux/software.rs"]
+mod software;
 mod sources;
 mod state;
 mod thumbnail;

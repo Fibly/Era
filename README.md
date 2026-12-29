@@ -171,9 +171,12 @@ graphics setup. Eligible local videos show a paused first picture during
 graphics initialization. Playback and audio start once the player is ready.
 
 The optimized renderer reuses matching video textures and returns pixel
-buffers to Photon after upload. For images of at least 131,072 pixels, the
-GPU builds the full mip chain with the same RGBA8 rounding as the CPU
-filter. Plain Cargo builds use the upstream renderer.
+buffers to Photon after upload. Streamed frames build only the mip levels
+needed for the current scale, including after resizing while paused. A
+native-size fullscreen picture without overlays goes straight to the
+output without a second filtering or dithering pass. Plain Windows Cargo
+builds use the upstream renderer. Run `./scripts/build-player.ps1 -Test`
+to test the installer’s renderer and frame handoff without signing.
 
 The binary lands at `target/release/era.exe`. Run `cargo test` for the unit
 tests (format classification, playlist naming, and the aspect-lock math).

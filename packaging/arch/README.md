@@ -55,9 +55,12 @@ packaging/arch/build
 Use `scripts/linux` for Cargo commands on Linux. The wrapper patches private
 copies under `target` without changing the registry. The rust-glass hook
 shares the window with Era and sets the desktop app ID. Linux also uses the
-Windows renderer's texture reuse, frame buffer recycling and mipmap patches.
-The OCIO workaround
-matches the Windows build and rejects embedded profiles in the release binary.
+Windows renderer's texture reuse, frame buffer recycling and on-demand
+mipmaps. On a CPU Vulkan adapter, a single unscaled opaque picture can go
+directly to the X11 or Wayland window buffer. Controls, subtitles, zoom,
+transparency and other compositions use Vulkan. Set
+`ERA_DISABLE_SOFTWARE_PRESENT=1` to compare the Vulkan path on a CPU adapter.
+The OCIO workaround matches the Windows build and rejects embedded profiles in the release binary.
 If you set `CARGO_TARGET_DIR`, pass the binary path to `packaging/arch/build`.
 
 To check frame reuse and rendered pixels and time 1080p uploads on your
@@ -65,7 +68,20 @@ Vulkan driver, run the same extra tests as CI. Timings include waiting for
 the GPU and exclude decoding. They are reported without a speed threshold.
 
 ```sh
-scripts/linux test --release -- --ignored ui::video_layer::tests:: --test-threads=1 --nocapture
+scripts/linux test --release -- --ignored ui::video_layer::tests:: native_picture_survives --test-threads=1 --nocapture
+```
+
+For a complete offscreen player frame from ready RGBA through presentation,
+run the following commands. The test uses 10 warmup and 50 timed frames.
+It excludes decode, window-system presentation and vsync. A software
+adapter may use native XRGB output. The playlist test creates 10,000
+temporary files and reports UI work and completed frames separately.
+
+```sh
+for scene in native scaled window controls subtitles; do
+  ERA_BENCH_SCENE=$scene scripts/linux test --release -- --ignored measure_1080p_render --nocapture
+done
+scripts/linux test --release -- --ignored measure_playlist_menu --nocapture
 ```
 
 Run the packaging step as a regular user. It uses `makepkg` twice, compares
