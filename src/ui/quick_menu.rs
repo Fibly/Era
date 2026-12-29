@@ -146,10 +146,27 @@ pub fn settings_menu(ctx: &mut Context, shared: &Arc<Shared>, anchor: Rect, open
     });
 }
 
+/// A seek may have the engine locked across several frames. Keep the
+/// previous choices visible, but never reuse them for a different source.
+pub(super) fn track_list(ctx: &mut Context, shared: &Shared) -> Arc<player::TrackList> {
+    let id = Id::new("player-tracks");
+    let generation = shared.sequence.generation();
+    if let Some(tracks) = player::track_list(shared) {
+        let tracks = Arc::new(tracks);
+        ctx.set(id, (generation, tracks.clone()));
+        return tracks;
+    }
+    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    ctx.try_get::<(u64, Arc<player::TrackList>)>(id)
+        .filter(|(source, _)| *source == generation)
+        .map(|(_, tracks)| tracks)
+        .unwrap_or_default()
+}
+
 /// The track picker popup, anchored to the language button.
 pub fn language_menu(ctx: &mut Context, shared: &Arc<Shared>, anchor: Rect) {
     rust_glass::widgets::popup::popup(ctx, quick_language_id(), anchor, 290.0, |ui| {
-        let tracks = player::track_list(shared);
+        let tracks = track_list(ui.ctx, shared);
         ui.padded(vec2(12.0, 4.0), |ui| {
             ui.caption("Audio");
             if tracks.audio.is_empty() {

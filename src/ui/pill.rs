@@ -3,6 +3,7 @@
 //! one adaptive glass capsule that slides in and out.
 
 use crate::player;
+use crate::player::transport::{Action, submit};
 use crate::state::{MediaKind, Shared};
 use crate::ui::{format_time, ghost_button};
 use rust_glass::prelude::*;
@@ -254,7 +255,7 @@ fn media_controls(
         ui.add_enabled(has_source && (!sequence || multiframe), |ui| {
             let icon = if playing { Icon::Pause } else { Icon::Play };
             if ui.add(Button::icon_only(icon).prominent()).clicked() {
-                let _ = player::toggle_playback(shared);
+                submit(shared, Action::Toggle);
             }
         });
         ui.add_enabled(has_source, |ui| {
@@ -302,25 +303,10 @@ fn media_controls(
             state.slider_rect = response.rect;
             let commit = response.released || (response.changed && !response.held);
             if commit && let Some(target) = state.scrub.take() {
-                if sequence {
-                    let _ = player::seek_media(shared, target.into());
-                    return;
-                }
                 let done = Arc::new(AtomicBool::new(false));
-                state.pending_seek = Some(PendingSeek {
-                    target,
-                    done: done.clone(),
-                });
-                let worker = shared.clone();
-                std::thread::spawn(move || {
-                    if player::seek_media(&worker, f64::from(target)).is_ok()
-                        && let Ok(mut time) = worker.time.lock()
-                    {
-                        time.position = f64::from(target);
-                    }
-                    done.store(true, Ordering::Release);
-                    worker.wake();
-                });
+                if submit(shared, Action::Seek(f64::from(target), done.clone())) && !sequence {
+                    state.pending_seek = Some(PendingSeek { target, done });
+                }
             }
             slider_response = Some(response);
         });
@@ -366,7 +352,7 @@ fn media_controls(
                 && volume_button.pointer.is_some_and(|p| (p - ui.ctx.input.press_origin).length() < 4.0);
             if ui.ctx.input.focused && (volume_button.clicked() || stationary_release) {
                 state.muted = !muted;
-                let _ = player::set_muted(shared, state.muted);
+                submit(shared, Action::Mute(state.muted));
                 if !state.muted && volume <= 0.001 {
                     apply_volume(shared, state, 0.5);
                 }
@@ -413,7 +399,7 @@ fn media_controls(
             if value != was {
                 state.muted = value <= 0.001;
                 if muted != state.muted {
-                    let _ = player::set_muted(shared, state.muted);
+                    submit(shared, Action::Mute(state.muted));
                 }
                 apply_volume(shared, state, value);
             } else if response.released && started_at.is_some_and(|start| start != value) {
@@ -519,7 +505,7 @@ fn draw_volume_track(ui: &mut Ui, rect: Rect, value: f32) {
 /// has settled.
 fn apply_volume(shared: &Arc<Shared>, state: &PillState, value: f32) {
     let value = value.clamp(0.0, 1.0);
-    let _ = player::set_volume(shared, value, false);
+    submit(shared, Action::Volume(value));
     if !state.volume_active {
         shared.settings.update(|settings| settings.volume = value);
         shared.bump_settings();

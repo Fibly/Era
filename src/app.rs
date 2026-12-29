@@ -3,6 +3,7 @@
 //! their own modules; this file only orchestrates.
 
 use crate::player;
+use crate::player::transport::{Action, submit};
 use crate::settings::GlassSettings;
 use crate::state::{MediaKind, PlayerTime, Shared, ToastIcon};
 use crate::ui::{empty_state, library_page, pill, quick_menu, seek_preview, settings_window, skip_indicator, subtitles, title_bar, toasts, video_layer, visualizer};
@@ -131,7 +132,7 @@ impl EraApp {
     /// shortcuts mirror the old web UI.
     fn handle_media_keys(&mut self, ctx: &mut Context) {
         if ctx.input.take_key(Key::Space) {
-            let _ = player::toggle_playback(&self.shared);
+            submit(&self.shared, Action::Toggle);
         }
         // Arrow keys seek unless the timeline slider owns them.
         if !self.pill.timeline_focused {
@@ -139,18 +140,18 @@ impl EraApp {
             let right = ctx.input.key(Key::Right);
             if left || right {
                 let delta = if right { 1 } else { -1 };
-                if player::seek_relative(&self.shared, delta * 5_000_000, None).is_ok() {
+                if submit(&self.shared, Action::Relative(delta * 5_000_000)) {
                     self.skip_indicator.show_seconds(ctx.time, delta * 5);
                 }
             }
         }
         if ctx.input.take_key(Key::Char(',')) {
-            if player::seek_relative(&self.shared, 0, Some(-1)).is_ok() {
+            if submit(&self.shared, Action::Step(-1)) {
                 self.skip_indicator.show_frames(ctx.time, -1);
             }
         }
         if ctx.input.take_key(Key::Char('.')) {
-            if player::seek_relative(&self.shared, 0, Some(1)).is_ok() {
+            if submit(&self.shared, Action::Step(1)) {
                 self.skip_indicator.show_frames(ctx.time, 1);
             }
         }

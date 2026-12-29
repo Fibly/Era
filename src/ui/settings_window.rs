@@ -408,7 +408,7 @@ fn playback_pane(ui: &mut Ui, shared: &Arc<Shared>) {
 }
 
 fn tracks_pane(ui: &mut Ui, shared: &Arc<Shared>) {
-    let tracks = player::track_list(shared);
+    let tracks = super::quick_menu::track_list(ui.ctx, shared);
     group(ui, "Audio", |ui| {
         if tracks.audio.is_empty() {
             ui.secondary("Open a video to see its audio tracks.");

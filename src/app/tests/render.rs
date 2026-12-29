@@ -100,7 +100,7 @@ fn measure_1080p_render() {
 fn measure_playlist_menu() {
     let count = 10_000;
     let shared = Arc::new(Shared::new(None));
-    let folder = std::env::temp_dir().join(format!("era-playlist-{}", std::process::id()));
+    let folder = std::env::temp_dir().join(format!("era-bench-playlist-{}", std::process::id()));
     std::fs::create_dir(&folder).unwrap();
     let path = |i| {
         folder.join(format!(

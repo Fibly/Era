@@ -5,6 +5,8 @@
 //! subtitles and publishes events; this module copies the interesting bits
 //! into shared state and wakes the UI.
 
+pub mod transport;
+
 use crate::sequence::Command;
 use crate::formats::{self, MediaKind};
 use crate::library::{Profile, TrackSig};
@@ -125,6 +127,7 @@ pub fn finish_shutdown(shared: &Shared) {
 
 /// Stops the engine when the window closes.
 pub fn shutdown(shared: &Shared) {
+    shared.transport.close();
     crate::playback::on_shutdown(shared);
     shared.sequence.stop();
     shared.library.flush();
@@ -204,17 +207,17 @@ pub fn advance_playlist(shared: Arc<Shared>, delta: i64) {
 
 // ----- transport -----
 
+#[cfg(test)]
 pub fn toggle_playback(shared: &Shared) -> Result<(), String> {
-    if shared.sequence.send(Command::Toggle) { return Ok(()); }
-    let runtime = shared
-        .runtime
-        .lock()
-        .map_err(|_| "Media engine state is unavailable.".to_string())?;
+    toggle(shared, &shared.runtime.lock().unwrap())
+}
+
+fn toggle(shared: &Shared, runtime: &EngineRuntime) -> Result<(), String> {
     let paused_at_end = runtime.playback_state() == PlaybackState::Paused
         && runtime.media_info().and_then(|info| info.duration_micros)
             .is_some_and(|end| end > 0 && runtime.position().as_micros() >= end);
     if paused_at_end || shared.finished.load(Ordering::Acquire) {
-        rewind(shared, &runtime)
+        rewind(shared, runtime)
     } else if runtime.playback_state() == PlaybackState::Playing {
         runtime.pause().map_err(|error| format!("Could not pause playback: {error}"))
     } else {
@@ -229,16 +232,16 @@ fn rewind(shared: &Shared, runtime: &EngineRuntime) -> Result<(), String> {
     Ok(())
 }
 
-pub fn seek_media(shared: &Shared, seconds: f64) -> Result<(), String> {
-    if shared.sequence.send(Command::Seek(seconds)) { return Ok(()); }
+#[cfg(test)]
+fn seek_media(shared: &Shared, seconds: f64) -> Result<(), String> {
+    seek(shared, &shared.runtime.lock().unwrap(), seconds)
+}
+
+fn seek(shared: &Shared, runtime: &EngineRuntime, seconds: f64) -> Result<(), String> {
     let micros = (seconds * 1_000_000.0).round() as i64;
     if micros < 0 {
         return Err("Seek position cannot be negative.".to_string());
     }
-    let runtime = shared
-        .runtime
-        .lock()
-        .map_err(|_| "Media engine state is unavailable.".to_string())?;
     shared.finished.store(false, Ordering::Release);
     runtime
         .seek(
@@ -250,13 +253,7 @@ pub fn seek_media(shared: &Shared, seconds: f64) -> Result<(), String> {
 
 /// Seeks relative to the current position. `frames` steps by whole video
 /// frames (pausing first); otherwise `delta_micros` is used.
-pub fn seek_relative(shared: &Shared, delta_micros: i64, frames: Option<i64>) -> Result<(), String> {
-    let command = frames.map_or(Command::Relative(delta_micros as f64 / 1_000_000.0), Command::Step);
-    if shared.sequence.send(command) { return Ok(()); }
-    let runtime = shared
-        .runtime
-        .lock()
-        .map_err(|_| "Media engine state is unavailable.".to_string())?;
+fn seek_relative(shared: &Shared, runtime: &EngineRuntime, delta_micros: i64, frames: Option<i64>) -> Result<(), String> {
     let Some(info) = runtime.media_info() else {
         return Ok(());
     };
@@ -276,7 +273,7 @@ pub fn seek_relative(shared: &Shared, delta_micros: i64, frames: Option<i64>) ->
         }
     }
     shared.finished.store(false, Ordering::Release);
-    let mut target = runtime.position().as_micros() + delta;
+    let mut target = runtime.position().as_micros().saturating_add(delta);
     if let Some(duration) = info.duration_micros {
         target = target.min(duration);
     }
@@ -285,44 +282,16 @@ pub fn seek_relative(shared: &Shared, delta_micros: i64, frames: Option<i64>) ->
         .map_err(|error| format!("Could not seek: {error}"))
 }
 
-pub fn set_muted(shared: &Shared, muted: bool) -> Result<(), String> {
-    shared
-        .runtime
-        .lock()
-        .map_err(|_| "Media engine state is unavailable.".to_string())?
-        .set_muted(muted)
-        .map_err(|error| format!("Could not change mute state: {error}"))
-}
-
-pub fn set_volume(shared: &Shared, volume: f32, persist: bool) -> Result<(), String> {
-    if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
-        return Err("Volume must be between 0 and 1.".to_string());
-    }
-    if persist {
-        shared.settings.update(|settings| settings.volume = volume);
-        shared.bump_settings();
-    }
-    shared
-        .runtime
-        .lock()
-        .map_err(|_| "Media engine state is unavailable.".to_string())?
-        .set_volume(volume)
-        .map_err(|error| format!("Could not change volume: {error}"))
-}
-
-pub fn set_playback_speed(shared: &Shared, rate: f32) -> Result<(), String> {
+pub fn set_playback_speed(shared: &Arc<Shared>, rate: f32) -> Result<(), String> {
     if !rate.is_finite() || !(0.25..=4.0).contains(&rate) {
         return Err("Speed must be between 0.25x and 4x.".to_string());
     }
     let changed = (shared.settings.get().playback_speed - rate).abs() > 0.001;
     shared.settings.update(|settings| settings.playback_speed = rate);
     shared.bump_settings();
-    shared
-        .runtime
-        .lock()
-        .map_err(|_| "Media engine state is unavailable.".to_string())?
-        .set_playback_rate(rate)
-        .map_err(|error| format!("Could not change playback speed: {error}"))?;
+    if !transport::submit(shared, transport::Action::Speed(rate)) {
+        return Err("Could not schedule speed change.".into());
+    }
     if changed {
         shared.notify("Playback speed", Some(format!("{rate}×")));
     }
@@ -338,6 +307,7 @@ pub struct TrackEntry {
     pub selected: bool,
 }
 
+#[derive(Default)]
 pub struct TrackList {
     pub audio: Vec<TrackEntry>,
     pub subtitles: Vec<TrackEntry>,
@@ -345,18 +315,17 @@ pub struct TrackList {
 
 /// The audio and subtitle tracks of the current source, with the active ones
 /// marked.
-pub fn track_list(shared: &Shared) -> TrackList {
+pub fn track_list(shared: &Shared) -> Option<TrackList> {
     let kind = shared.current_kind();
     let subtitles_enabled =
         shared.subtitles_enabled.load(Ordering::Acquire) && kind == MediaKind::Video;
-    let mut list = TrackList { audio: Vec::new(), subtitles: Vec::new() };
-    let Ok(runtime) = shared.runtime.lock() else {
-        return list;
-    };
+    let runtime = shared.runtime.try_lock().ok()?;
+    let mut list = TrackList::default();
     let Some(info) = runtime.media_info() else {
-        return list;
+        return Some(list);
     };
     let selection = runtime.stream_selection().unwrap_or_default();
+    drop(runtime);
     let active_audio = selection
         .audio
         .or_else(|| info.audio.as_ref().map(|audio| audio.stream_index));
@@ -383,7 +352,7 @@ pub fn track_list(shared: &Shared) -> TrackList {
             StreamKind::Subtitle | StreamKind::Video => {}
         }
     }
-    list
+    Some(list)
 }
 
 type Tracks = Vec<(usize, TrackSig)>;

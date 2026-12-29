@@ -198,6 +198,7 @@ impl PreviewChannel {
 /// Everything the UI and the background threads share.
 pub struct Shared {
     pub runtime: Mutex<EngineRuntime>,
+    pub transport: crate::player::transport::Transport,
     pub watcher: Mutex<Option<crate::instance::Watcher>>,
     pub shutdown: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Newest decoded frame from the engine, consumed by the conversion
@@ -297,6 +298,7 @@ impl Shared {
         });
         Self {
             runtime: Mutex::new(wiring.runtime),
+            transport: Default::default(),
             watcher: Mutex::new(None),
             shutdown: Mutex::new(None),
             slot: wiring.slot,
