@@ -45,7 +45,7 @@ sudo pacman -S --needed base-devel git rust clang jq ffmpeg alsa-lib fontconfig 
   libx11 libxcursor libxi libxrandr libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader \
   libsecret shared-mime-info xdg-utils xdg-desktop-portal desktop-file-utils
 git clone https://github.com/moonshift-studio/Photon "../Video Rendering Pipeline"
-git -C "../Video Rendering Pipeline" fetch origin 5bf5437517a25a98839f674830242a82554cff8f
+git -C "../Video Rendering Pipeline" fetch origin 641515957a0728acf56768531d4baa5cf38f505a
 git -C "../Video Rendering Pipeline" checkout --detach FETCH_HEAD
 scripts/linux test --release
 scripts/linux build --release
