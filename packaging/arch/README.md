@@ -26,7 +26,10 @@ Use a Vulkan driver for your GPU, an ALSA output (including PipeWire's ALSA
 plugin), and a desktop portal backend with a file chooser. On Wayland the
 compositor controls focus, stacking and placement. Era hides the pin button
 there. Floating windows request an initial fit. Interactive resize follows
-the desktop's rules while the picture keeps its proportions.
+the desktop's rules while the picture keeps its proportions. On Wayland,
+Era prefers mailbox presentation when supported. This keeps the latest
+frame synchronized with the compositor and avoids stalls when the driver
+and compositor use different clocks.
 
 Settings and custom icons use `$XDG_CONFIG_HOME/studio.moonshift.era`.
 Library data and media sources use `$XDG_DATA_HOME/studio.moonshift.era`.
@@ -109,8 +112,11 @@ or upload is needed.
 ## Release setup
 
 The Arch workflow runs on pull requests and can also run manually. In its
-disposable container it installs and removes the package and runs a virtual
-X11 session with a synthetic video. Test sound, desktop file selection,
+disposable container it installs and removes the package. Run
+`packaging/arch/smoke` with Xvfb and xdotool, or `packaging/arch/smoke-wayland`
+with Weston, to repeat the installed-player checks. Both use a temporary
+home and synthetic video. The Wayland test checks the application ID and
+buffer submissions to catch stalls. Test sound, desktop file selection,
 fullscreen, track switching, seeking, streaming and keyring persistence on
 real Wayland and X11 desktops before announcing support.
 

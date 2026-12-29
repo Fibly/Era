@@ -22,7 +22,7 @@ jobs:
             libx11 libxcursor libxi libxrandr libxkbcommon libxkbcommon-x11 wayland fontconfig \
             vulkan-icd-loader vulkan-swrast libsecret shared-mime-info xdg-utils \
             xdg-desktop-portal desktop-file-utils xorg-server-xvfb xorg-xauth \
-            xdotool ttf-dejavu dbus
+            xdotool ttf-dejavu dbus weston
           useradd -m builder
       - uses: actions/checkout@v4
         with:
@@ -58,6 +58,7 @@ jobs:
           pacman -U --noconfirm packaging/dist/arch/*.pkg.tar.zst
           pacman -Qk moonshift-era-bin
           runuser -u builder -- packaging/arch/smoke
+          runuser -u builder -- packaging/arch/smoke-wayland
           pacman -U --noconfirm packaging/dist/arch/*.pkg.tar.zst
           pacman -R --noconfirm moonshift-era-bin
           test ! -e /usr/bin/moonshift-era

@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Check the installed player without a real display, session bus or media library.
+set -euo pipefail
+if [[ ${1:-} == --client ]]; then
+    cd "$HOME"
+    [[ $HOME == "$XDG_RUNTIME_DIR" && -s "Test Video.mp4" ]]
+    touch player.log
+    WAYLAND_DEBUG=client moonshift-era "Test Video.mp4" >player.log 2>&1 &
+    pid=$!
+    trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
+    # Allow time for a cold software Vulkan pipeline before measuring progress.
+    until grep -q 'wl_surface.*attach(wl_buffer' player.log; do
+        kill -0 "$pid"
+        sleep 0.2
+    done
+    sleep 5
+    kill -0 "$pid"
+    grep -Fq 'set_app_id("studio.moonshift.Era")' player.log
+    # Include redraws. This catches stalls, it does not measure video FPS.
+    count=$(grep -c 'wl_surface.*attach(wl_buffer' player.log)
+    echo "Wayland attached $count buffers in five seconds"
+    (( count > 30 ))
+    touch passed
+    exit
+fi
+
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+unset DISPLAY WAYLAND_DISPLAY XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME XDG_STATE_HOME
+export HOME="$root" XDG_RUNTIME_DIR="$root" XDG_SESSION_TYPE=wayland
+echo 'pcm.!default { type null }' > "$root/.asoundrc"
+ffmpeg -nostdin -loglevel error -f lavfi -i testsrc2=size=640x360:rate=24:duration=8 \
+    -c:v mpeg4 "$root/Test Video.mp4"
+# Weston can exit successfully even if its client failed. Require the client marker.
+if ! timeout 60 dbus-run-session -- weston --no-config --backend=headless --renderer=pixman \
+    --shell=kiosk --width=960 --height=600 -- "$(realpath "$0")" --client ||
+    [[ ! -f $root/passed ]]; then
+    tail -n 40 "$root/player.log" >&2
+    exit 1
+fi

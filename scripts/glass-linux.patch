@@ -21,3 +21,25 @@
          let attrs = match &o.icon {
              Some(i) => match winit::window::Icon::from_rgba(i.rgba.clone(), i.width, i.height) {
                  Ok(icon) => attrs.with_window_icon(Some(icon)),
+@@ -328,8 +333,19 @@
+             .get_default_config(&gpu.adapter, size.width.max(1), size.height.max(1))
+             .ok_or("the surface is not supported by the adapter")?;
+         config.format = format;
+-        config.present_mode =
+-            if o.vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
++        // Some Wayland compositors advertise a different presentation clock
++        // from Mesa's FIFO timer. A mismatched deadline can stall every other
++        // frame. Mailbox keeps the latest tear-free frame, paced by winit's
++        // pre_present_notify callback, without a FIFO commit timer.
++        config.present_mode = if !o.vsync {
++            wgpu::PresentMode::AutoNoVsync
++        } else if winit::platform::wayland::ActiveEventLoopExtWayland::is_wayland(el)
++            && caps.present_modes.contains(&wgpu::PresentMode::Mailbox)
++        {
++            wgpu::PresentMode::Mailbox
++        } else {
++            wgpu::PresentMode::AutoVsync
++        };
+         config.desired_maximum_frame_latency = 1;
+         surface.configure(&gpu.device, &config);
+         let renderer = Renderer::new(&gpu, format);
