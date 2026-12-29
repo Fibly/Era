@@ -18,11 +18,14 @@ prepare() {
     if [[ $name == rust-glass ]]; then cp "${source%/*}"/{GUIDE,README}.md "$dir/"; fi
     echo "$dir"
 }
-stamp=$(cat scripts/linux scripts/glass-linux.patch | sha256sum | cut -d' ' -f1)
+patches=(scripts/glass-{linux,mips,stream}.patch)
+stamp=$(cat scripts/linux "${patches[@]}" | sha256sum | cut -d' ' -f1)
 glass=$(prepare rust-glass 0.4.0)
 ocio=$(prepare ocio 0.3.1)
 if [[ ! -f "$glass/.prepared-$stamp" ]]; then
-    git -C "$glass" apply --no-index "$PWD/scripts/glass-linux.patch"
+    for patch in "${patches[@]}"; do
+        git -C "$glass" apply --no-index "$PWD/$patch"
+    done
     touch "$glass/.prepared-$stamp"
 fi
 # Same external-profile-only workaround as build-player.ps1.

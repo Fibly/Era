@@ -101,7 +101,7 @@ fn run(shared: &Shared) {
             .ok();
         }
         let Some(converter) = converter.as_mut() else { continue };
-        #[cfg(era_stream_uploads)]
+        #[cfg(any(target_os = "linux", era_stream_uploads))]
         if let Some(pixels) = shared.video.take_pixels() {
             converter.recycle_buffer(pixels);
         }
@@ -113,7 +113,7 @@ fn run(shared: &Shared) {
             }
         };
         if generation != shared.sequence.generation() || shared.sequence.active() {
-            #[cfg(era_stream_uploads)]
+            #[cfg(any(target_os = "linux", era_stream_uploads))]
             converter.recycle_buffer(rgba);
             continue;
         }

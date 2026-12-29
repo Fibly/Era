@@ -42,7 +42,7 @@ Vulkan driver for your GPU, or `vulkan-swrast` for software tests.
 
 ```sh
 sudo pacman -S --needed base-devel git rust clang jq ffmpeg alsa-lib fontconfig \
-  libx11 libxcursor libxi libxrandr libxkbcommon wayland vulkan-icd-loader \
+  libx11 libxcursor libxi libxrandr libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader \
   libsecret shared-mime-info xdg-utils xdg-desktop-portal desktop-file-utils
 git clone https://github.com/moonshift-studio/Photon "../Video Rendering Pipeline"
 git -C "../Video Rendering Pipeline" checkout 7be7f524f38ade830fcae40254e804febdd17bb0
@@ -53,9 +53,19 @@ packaging/arch/build
 
 Use `scripts/linux` for Cargo commands on Linux. The wrapper patches private
 copies under `target` without changing the registry. The rust-glass hook
-shares the window with Era and sets the desktop app ID. The OCIO workaround
+shares the window with Era and sets the desktop app ID. Linux also uses the
+Windows renderer's texture reuse, frame buffer recycling and mipmap patches.
+The OCIO workaround
 matches the Windows build and rejects embedded profiles in the release binary.
 If you set `CARGO_TARGET_DIR`, pass the binary path to `packaging/arch/build`.
+
+To check frame reuse and rendered pixels and time 1080p uploads on your
+Vulkan driver, run the same extra tests as CI. Timings include waiting for
+the GPU and exclude decoding. They are reported without a speed threshold.
+
+```sh
+scripts/linux test --release -- --ignored ui::video_layer::tests:: --test-threads=1 --nocapture
+```
 
 Run the packaging step as a regular user. It uses `makepkg` twice, compares
 both packaged binaries with the tested executable, and writes the download,

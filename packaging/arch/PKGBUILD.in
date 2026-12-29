@@ -7,7 +7,7 @@ url='https://github.com/moonshift-studio/Era'
 # Upstream currently declares no license for Era itself.
 license=('LicenseRef-Unknown')
 depends=('alsa-lib' 'ffmpeg' 'fontconfig' 'glibc' 'libgcc' 'libsecret'
-         'libx11' 'libxcursor' 'libxi' 'libxkbcommon' 'libxrandr'
+         'libx11' 'libxcursor' 'libxi' 'libxkbcommon' 'libxkbcommon-x11' 'libxrandr'
          'shared-mime-info' 'vulkan-icd-loader' 'vulkan-driver' 'wayland'
          'xdg-desktop-portal' 'xdg-utils')
 optdepends=('org.freedesktop.secrets: remember API keys, headers and Jellyfin logins'

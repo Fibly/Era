@@ -19,7 +19,7 @@ jobs:
       - name: Install build and runtime dependencies
         run: |
           pacman -Syu --noconfirm --needed git rust clang jq ffmpeg alsa-lib \
-            libx11 libxcursor libxi libxrandr libxkbcommon wayland fontconfig \
+            libx11 libxcursor libxi libxrandr libxkbcommon libxkbcommon-x11 wayland fontconfig \
             vulkan-icd-loader vulkan-swrast libsecret shared-mime-info xdg-utils \
             xdg-desktop-portal desktop-file-utils xorg-server-xvfb xorg-xauth \
             xdotool ttf-dejavu dbus
@@ -39,7 +39,12 @@ jobs:
         run: |
           chown -R builder:builder .
           if [[ $GITHUB_REF_TYPE == tag ]]; then export RELEASE_TAG="$GITHUB_REF_NAME"; fi
-          runuser -u builder -- env CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 scripts/linux test --release
+          runtime=$(runuser -u builder -- mktemp -d)
+          tests=(runuser -u builder -- env "XDG_RUNTIME_DIR=$runtime"
+                 CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+                 scripts/linux test --release)
+          "${tests[@]}"
+          "${tests[@]}" -- --ignored ui::video_layer::tests:: --test-threads=1 --nocapture
           runuser -u builder -- scripts/linux build --release
           runuser -u builder -- packaging/arch/build
       - name: Check installation, reinstallation and removal in this container
