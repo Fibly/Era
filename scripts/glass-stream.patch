@@ -1,6 +1,15 @@
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -422,13 +422,7 @@
+@@ -90,6 +90,8 @@
+ pub trait App {
+     /// Called once, before the first frame. Load images here.
+     fn setup(&mut self, _ctx: &mut Context) {}
++    /// Called after the window handles a redraw, excluding the hidden setup frame.
++    fn redraw_complete(&mut self) {}
+     /// Describes the whole interface for this frame. Runs only when something
+     /// changed or an animation is running.
+     fn update(&mut self, ctx: &mut Context, info: &FrameInfo);
+@@ -422,13 +424,7 @@
          let ui_ms = (ui_done - now).as_secs_f32() * 1000.0;
          self.info.ui_ms = smooth(self.info.ui_ms, ui_ms);
 
@@ -15,6 +24,16 @@
          live.renderer.upload_atlas(&mut self.ctx.text);
 
          use wgpu::CurrentSurfaceTexture as C;
+@@ -614,6 +610,9 @@
+             WindowEvent::RedrawRequested => {
+                 self.redraw = false;
+                 self.frame();
++                if self.live.is_some() {
++                    self.app.redraw_complete();
++                }
+                 dirty = false;
+             }
+             WindowEvent::CursorMoved { position, .. } => {
 --- a/src/context.rs
 +++ b/src/context.rs
 @@ -240,7 +240,10 @@
@@ -318,3 +337,11 @@
          let view = &self.view;
          let t1 = std::time::Instant::now();
          self.renderer.render(&self.ctx.paint.data, view, self.size.0, self.size.1);
+@@ -103,6 +99,7 @@
+         };
+         self.info.last = last;
+         self.info.peak = self.peaks.add(self.time, last);
++        app.redraw_complete();
+     }
+
+     /// Runs frames of 1/60 second until nothing animates any more, for at most

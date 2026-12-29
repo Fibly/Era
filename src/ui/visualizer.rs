@@ -246,7 +246,10 @@ impl Visualizer {
             return;
         }
         if monitor.sample_rate() == 0 {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            // The device is unavailable for this engine. No samples can
+            // arrive, so stop scheduling the spectrum animation.
+            monitor.enable(false);
+            self.spectrum = None;
             return;
         }
         let spectrum = self.spectrum.get_or_insert_with(|| {

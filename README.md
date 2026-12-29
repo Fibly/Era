@@ -151,7 +151,7 @@ the same revision with [shared decoded frames](https://github.com/moonshift-stud
 From the Era directory in PowerShell run
 
 ```powershell
-git -C "../Video Rendering Pipeline" fetch origin 34e50b0c6c9a54fc7d3256dd4bb2029a3fc82f40
+git -C "../Video Rendering Pipeline" fetch origin 3342c4adc2571ab19000678e364a58fc5952452c
 git -C "../Video Rendering Pipeline" checkout --detach FETCH_HEAD
 ./scripts/build-player.ps1
 ```
@@ -168,7 +168,10 @@ and delegates to `build-player.ps1` when that script is present. The
 release tries hardware Vulkan before normal adapter selection and respects
 `WGPU_BACKEND`. Font discovery and the first font matches run during
 graphics setup. Eligible local videos show a paused first picture during
-graphics initialization. Playback and audio start once the player is ready.
+graphics initialization. The optimized Windows and Arch builds hold the
+playback clock through the first visible redraw. If the audio driver
+fails to open or stalls at startup, Era warns once and continues silently.
+Check the audio output and restart Era to retry.
 
 The optimized renderer reuses matching video textures and returns pixel
 buffers to Photon after upload. Streamed frames build only the mip levels

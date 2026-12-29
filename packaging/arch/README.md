@@ -31,6 +31,11 @@ Era prefers mailbox presentation when supported. This keeps the latest
 frame synchronized with the compositor and avoids stalls when the driver
 and compositor use different clocks.
 
+A cold start holds the playback clock through the first visible redraw.
+If the audio device fails to open or takes over two seconds to start,
+Era warns once and continues silently. Check your audio route and restart
+Era to retry. With PipeWire, check that the session manager is running.
+
 Settings and custom icons use `$XDG_CONFIG_HOME/studio.moonshift.era`.
 Library data and media sources use `$XDG_DATA_HOME/studio.moonshift.era`.
 The source cache uses `$XDG_CACHE_HOME/studio.moonshift.era`. Defaults are
@@ -48,7 +53,7 @@ sudo pacman -S --needed base-devel git rust clang jq ffmpeg alsa-lib fontconfig 
   libx11 libxcursor libxi libxrandr libxkbcommon libxkbcommon-x11 wayland vulkan-icd-loader \
   libsecret shared-mime-info xdg-utils xdg-desktop-portal desktop-file-utils
 git clone https://github.com/moonshift-studio/Photon "../Video Rendering Pipeline"
-git -C "../Video Rendering Pipeline" fetch origin 34e50b0c6c9a54fc7d3256dd4bb2029a3fc82f40
+git -C "../Video Rendering Pipeline" fetch origin 3342c4adc2571ab19000678e364a58fc5952452c
 git -C "../Video Rendering Pipeline" checkout --detach FETCH_HEAD
 scripts/linux test --release
 scripts/linux build --release
@@ -73,7 +78,7 @@ subtitle tracks mid-cue. The subtitle test generates a short video with
 two local SRT tracks using the FFmpeg command-line tool.
 
 ```sh
-scripts/linux test --release -- --ignored ui::video_layer::tests:: native_picture_survives subtitle_events_follow --test-threads=1 --nocapture
+scripts/linux test --release -- --ignored ui::video_layer::tests:: native_picture_survives startup_waits_for_redraw subtitle_events_follow --test-threads=1 --nocapture
 ```
 
 Use the same adapter and build profile when comparing runs. The render

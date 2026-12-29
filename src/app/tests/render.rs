@@ -17,6 +17,30 @@ fn pattern() -> Vec<u8> {
     pixels
 }
 
+#[cfg(any(target_os = "linux", era_stream_uploads))]
+#[test]
+#[ignore = "needs a graphics adapter"]
+fn startup_waits_for_redraw_and_cancels_on_early_close() {
+    use std::sync::mpsc::TryRecvError;
+
+    let mut head = Headless::new(760, 520, 1.0).unwrap();
+    for close_early in [false, true] {
+        let shared = Arc::new(Shared::new(None));
+        let mut app = EraApp::new(shared.clone());
+        let ready = app.startup_signal();
+        app.setup(&mut head.ctx);
+        assert_eq!(ready.try_recv(), Err(TryRecvError::Empty));
+        if !close_early {
+            head.step(&mut app, 0.016, &[]);
+            assert_eq!(ready.try_recv(), Ok(()));
+            assert_eq!(ready.try_recv(), Err(TryRecvError::Disconnected));
+        }
+        assert!(app.close_requested(&mut head.ctx));
+        assert_eq!(ready.try_recv(), Err(TryRecvError::Disconnected));
+        player::finish_shutdown(&shared);
+    }
+}
+
 #[test]
 #[ignore = "Run in release mode on a Vulkan adapter"]
 fn measure_1080p_render() {

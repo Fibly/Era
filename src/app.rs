@@ -109,6 +109,12 @@ impl EraApp {
         rx
     }
 
+    fn release_startup(&mut self) {
+        if let Some(ready) = self.startup.take() {
+            let _ = ready.send(());
+        }
+    }
+
     fn sync_settings(&mut self) {
         let version = self.shared.settings_version.load(Ordering::Acquire);
         if version != self.settings_seen {
@@ -218,14 +224,22 @@ impl App for EraApp {
             drop(self.first_paint.take());
             self.presentation.release();
         }
-        if let Some(ready) = self.startup.take() {
-            let _ = ready.send(());
-        }
+        // The unpatched developer build has no presentation callback.
+        #[cfg(not(any(target_os = "linux", era_stream_uploads)))]
+        self.release_startup();
         // Folder enumeration, preview workers and update checks are not
         // needed to decode the first picture or create the window.
         player::spawn_background_pumps(self.shared.clone());
         ctx.theme.dark = true;
         ctx.clear_color = Color::BLACK;
+    }
+
+    #[cfg(any(target_os = "linux", era_stream_uploads))]
+    fn redraw_complete(&mut self) {
+        // Shader warmup and the first compositor resize can take hundreds
+        // of milliseconds. Keep the primed picture and audio clock paused
+        // through the hidden setup frame and the first visible redraw.
+        self.release_startup();
     }
 
     #[cfg(target_os = "linux")]

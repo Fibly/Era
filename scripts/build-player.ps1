@@ -51,7 +51,7 @@ try {
             $started = Get-Date
             cargo --config $configPath test --locked --bin era -- --test-threads=1 --nocapture
             if ($LASTEXITCODE -eq 0) {
-                cargo --config $configPath test --locked --bin era -- --ignored replaces_resizes_and_clears returns_only_completed native_picture_survives --test-threads=1 --nocapture
+                cargo --config $configPath test --locked --bin era -- --ignored replaces_resizes_and_clears returns_only_completed native_picture_survives startup_waits_for_redraw --test-threads=1 --nocapture
             }
             if ($LASTEXITCODE -ne 0) {
                 # An exception in a native backend may terminate the harness

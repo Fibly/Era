@@ -1101,6 +1101,7 @@ fn spawn_time_pump(shared: Arc<Shared>) {
         let mut still_ticks = 0;
         let mut delay = Duration::from_millis(250);
         let mut buffering_ticks = 0;
+        let mut warned_about_output = false;
         loop {
             let idle = shared.sequence.active()
                 || shared.source.lock().is_ok_and(|source| source.is_empty());
@@ -1123,6 +1124,19 @@ fn spawn_time_pump(shared: Arc<Shared>) {
                 // source's timeline. Remote event URIs are sanitized.
                 let current = crate::playback::current_event_uri(&shared);
                 let probe = runtime.media_info().filter(|info| info.source_uri == current);
+                // Photon can detect a stalled device only after the first
+                // samples arrive. Warn once and leave silent files alone.
+                if !warned_about_output
+                    && probe.as_ref().is_some_and(|info| info.audio.is_some())
+                    && shared.monitor.try_lock().is_ok_and(|monitor| monitor.sample_rate() == 0)
+                {
+                    warned_about_output = true;
+                    shared.toast(
+                        ToastIcon::Warning,
+                        "Audio output unavailable",
+                        Some("Check your sound device and restart Era to try again.".into()),
+                    );
+                }
                 let time = probe.as_ref().map(|info| PlayerTime {
                     position: runtime.position().as_micros() as f64 / 1_000_000.0,
                     duration: info.duration_micros.unwrap_or(0) as f64 / 1_000_000.0,
