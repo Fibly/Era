@@ -283,14 +283,13 @@ fn start(shared: &Arc<Shared>, path: &Path, paths: Vec<PathBuf>, id: u64) -> Res
     let worker = shared.clone();
     std::thread::spawn(move || playback.run(&worker, id, rx));
     drop(switch);
-    if let Ok(mut playlist) = shared.playlist.lock()
+    if count == 1 {
+        crate::library::Playlist::update(&shared, &path.to_string_lossy(), id);
+        shared.wake();
+    } else if let Ok(mut playlist) = shared.playlist.lock()
         && shared.sequence.generation() == id
     {
-        if count == 1 {
-            playlist.focus(&path.to_string_lossy());
-        } else {
-            *playlist = Default::default();
-        }
+        *playlist = Default::default();
     }
     Ok(())
 }

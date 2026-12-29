@@ -325,3 +325,6 @@ fn hiding_controls_cannot_wake_themselves_under_a_parked_pointer() {
         player::shutdown(&shared);
     }
 }
+
+#[cfg(target_os = "linux")]
+mod render;

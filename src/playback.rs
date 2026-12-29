@@ -90,7 +90,7 @@ pub struct PlaybackSession {
     pub event_uri: String,
     pub candidates: Vec<PlaybackCandidate>,
     pub candidate_index: usize,
-    pub queue: Vec<QueueItem>,
+    pub queue: Arc<[QueueItem]>,
     pub queue_index: Option<usize>,
     pub report: Option<ProgressTarget>,
     pub resume: Option<f64>,
@@ -445,7 +445,7 @@ pub fn open_request(
         event_uri: first_event,
         candidates: resolved.candidates,
         candidate_index: 0,
-        queue: resolved.queue,
+        queue: resolved.queue.into(),
         queue_index: resolved.queue_index,
         report: resolved.report,
         resume,
@@ -463,7 +463,12 @@ pub fn open_request(
         *slot = Some(session.clone());
     }
     let result = start_candidate(shared, &session, window, resume);
+    let id = shared.sequence.generation();
     drop(switch);
+    if result.is_ok() && switch_is_local && shared.current_source() == session.event_uri {
+        crate::library::Playlist::update(shared, &session.event_uri, id);
+        shared.wake();
+    }
     result
 }
 
@@ -530,13 +535,6 @@ fn start_candidate(
         }
     }
     shared.set_error(None);
-    shared.wake();
-    if matches!(session.origin, PlayOrigin::Local)
-        && let Ok(mut playlist) = shared.playlist.lock()
-        && matches_current(shared, &session.event_uri)
-    {
-        playlist.focus(&session.event_uri);
-    }
     shared.wake();
     Ok(())
 }
@@ -844,7 +842,7 @@ mod tests {
             event_uri: event_uri.to_string(),
             candidates,
             candidate_index: 0,
-            queue: Vec::new(),
+            queue: Arc::default(),
             queue_index: None,
             report: None,
             resume: None,
@@ -925,7 +923,7 @@ mod tests {
             QueueItem { item_id: "e1".to_string(), title: "S01E01 · Pilot".to_string() },
             QueueItem { item_id: "e2".to_string(), title: "S01E02 · Two".to_string() },
             QueueItem { item_id: "e3".to_string(), title: "S01E03 · Three".to_string() },
-        ];
+        ].into();
         test_session.queue_index = Some(1);
         *shared.playback.lock().unwrap() = Some(test_session);
 

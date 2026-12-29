@@ -10,84 +10,77 @@ use std::{
     cmp::Ordering,
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-#[derive(Clone, Serialize)]
 pub struct PlaylistItem {
     pub path: String,
     pub name: String,
 }
 
-#[derive(Clone, Serialize, Default)]
-pub struct PlaylistView {
-    pub items: Vec<PlaylistItem>,
+impl PlaylistItem {
+    fn new(path: String) -> Self {
+        Self { name: file_name(&path), path }
+    }
+}
+
+/// The UI holds an inexpensive immutable snapshot while it draws. Opening a
+/// different file in the same folder only moves the cursor.
+#[derive(Clone, Default)]
+pub struct Playlist {
+    pub items: Arc<[PlaylistItem]>,
     pub index: usize,
 }
 
-#[derive(Default)]
-pub struct Playlist {
-    items: Vec<String>,
-    index: usize,
-}
-
 impl Playlist {
-    /// Points at `source`, rebuilding from its folder when it isn't in the
-    /// current list (a new folder or a freshly added file).
+    /// Scan and sort on the caller's worker, without blocking the controls.
+    /// A slower scan for a previous source must never replace the new list.
+    pub fn update(shared: &crate::state::Shared, source: &str, generation: u64) {
+        let Ok(mut next) = shared.playlist.lock().map(|p| p.clone()) else { return };
+        next.focus(source);
+        if let Ok(mut current) = shared.playlist.lock()
+            && shared.sequence.generation() == generation
+        {
+            std::mem::swap(&mut *current, &mut next);
+        }
+        // Drop the previous, potentially large list outside the mutex.
+    }
+
     pub fn focus(&mut self, source: &str) {
-        if let Some(position) = self.items.iter().position(|item| item == source) {
+        if let Some(position) = self.items.iter().position(|item| item.path == source) {
             self.index = position;
             return;
         }
         let mut items = Vec::new();
-        if let Some(folder) = Path::new(source).parent().filter(|_| Path::new(source).is_file()) {
-            if let Ok(entries) = std::fs::read_dir(folder) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if crate::formats::is_media_file(&path) && entry.file_type().is_ok_and(|ty| ty.is_file() || (ty.is_symlink() && path.is_file())) {
-                        items.push(path.to_string_lossy().into_owned());
-                    }
+        if let Some(folder) = Path::new(source).parent().filter(|_| Path::new(source).is_file())
+            && let Ok(entries) = std::fs::read_dir(folder)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if crate::formats::is_media_file(&path)
+                    && entry.file_type().is_ok_and(|ty| ty.is_file() || (ty.is_symlink() && path.is_file()))
+                {
+                    items.push(PlaylistItem::new(path.to_string_lossy().into_owned()));
                 }
             }
         }
-        items.sort_by_cached_key(|item| natural_key(&file_name(item)));
-        match items.iter().position(|item| item == source) {
-            Some(position) => {
-                self.items = items;
-                self.index = position;
-            }
-            None => {
-                self.items = vec![source.to_string()];
-                self.index = 0;
-            }
+        items.sort_by_cached_key(|item| natural_key(&item.name));
+        if let Some(index) = items.iter().position(|item| item.path == source) {
+            self.items = items.into();
+            self.index = index;
+        } else {
+            self.items = Arc::from([PlaylistItem::new(source.to_string())]);
+            self.index = 0;
         }
     }
 
     pub fn at(&self, index: usize) -> Option<String> {
-        self.items.get(index).cloned()
+        self.items.get(index).map(|item| item.path.clone())
     }
 
     pub fn neighbour(&self, delta: i64) -> Option<String> {
-        let target = self.index as i64 + delta;
-        if target < 0 {
-            return None;
-        }
-        self.at(target as usize)
-    }
-
-    pub fn view(&self) -> PlaylistView {
-        PlaylistView {
-            items: self
-                .items
-                .iter()
-                .map(|path| PlaylistItem {
-                    path: path.clone(),
-                    name: file_name(path),
-                })
-                .collect(),
-            index: self.index,
-        }
+        self.at(self.index.checked_add_signed(delta.try_into().ok()?)?)
     }
 }
 
@@ -402,6 +395,40 @@ fn is_noise(token: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playlist_snapshots_share_rows_and_keep_their_own_selection() {
+        let mut playlist = Playlist {
+            items: Arc::from([
+                PlaylistItem::new("folder/ep 1.mkv".into()),
+                PlaylistItem::new("folder/ep 2.mkv".into()),
+            ]),
+            index: 0,
+        };
+        let before = playlist.clone();
+        playlist.focus("folder/ep 2.mkv");
+        assert!(Arc::ptr_eq(&before.items, &playlist.items));
+        assert_eq!(playlist.index, 1);
+        assert_eq!(before.index, 0);
+        assert_eq!(before.neighbour(1), playlist.at(1));
+        assert_eq!(playlist.neighbour(-1), before.at(0));
+        assert_eq!(playlist.neighbour(i64::MAX), None);
+        assert_eq!(playlist.neighbour(1), None);
+        playlist.focus("different.mkv");
+        assert_eq!(playlist.items[0].name, "different.mkv");
+        assert_eq!(before.items.len(), 2);
+    }
+
+    #[test]
+    fn a_late_folder_scan_cannot_replace_a_newer_playlist() {
+        let shared = crate::state::Shared::new(None);
+        let old = shared.sequence.generation();
+        shared.sequence.stop();
+        Playlist::update(&shared, "new.mkv", shared.sequence.generation());
+        Playlist::update(&shared, "old.mkv", old);
+        assert_eq!(shared.playlist.lock().unwrap().at(0).as_deref(), Some("new.mkv"));
+        crate::player::shutdown(&shared);
+    }
 
     #[test]
     fn episodes_of_one_series_share_a_key() {

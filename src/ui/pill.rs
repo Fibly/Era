@@ -118,7 +118,7 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, state: &mut P
 }
 
 fn image_controls(ui: &mut Ui, shared: &Arc<Shared>, state: &mut PillState) {
-    let playlist = shared.playlist.lock().map(|p| p.view()).unwrap_or_default();
+    let playlist = shared.playlist.lock().map(|p| p.clone()).unwrap_or_default();
     let has_source = !playlist.items.is_empty();
     ui.horizontal(|ui| {
         ui.add_enabled(has_source, |ui| {
@@ -132,13 +132,13 @@ fn image_controls(ui: &mut Ui, shared: &Arc<Shared>, state: &mut PillState) {
         let name = playlist
             .items
             .get(playlist.index)
-            .map(|item| item.name.clone())
-            .unwrap_or_else(|| "Image".to_string());
+            .map(|item| item.name.as_str())
+            .unwrap_or("Image");
         let cluster = trailing_width(ui, "pill.image-cluster");
         let title_w = (ui.available_width() - GAP - GAP - cluster).max(60.0);
         let title_rect = ui.allocate(vec2(title_w, 36.0));
         let st = TextStyle::new(13.0).weight(Weight::Medium);
-        let name = crate::ui::ellipsize(ui.ctx, &name, &st, title_w - 8.0);
+        let name = crate::ui::ellipsize(ui.ctx, name, &st, title_w - 8.0);
         let layout = ui.layout_text(&name, &st);
         let color = ui.surface.text_color();
         ui.painter().text(

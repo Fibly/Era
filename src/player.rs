@@ -202,18 +202,6 @@ pub fn advance_playlist(shared: Arc<Shared>, delta: i64) {
     });
 }
 
-pub fn play_playlist_item(shared: &Arc<Shared>, index: usize) -> Result<(), String> {
-    let target = shared
-        .playlist
-        .lock()
-        .map_err(|_| "The playlist is unavailable.".to_string())?
-        .at(index);
-    match target {
-        Some(path) => open_source(shared, &path),
-        None => Err("That playlist entry no longer exists.".to_string()),
-    }
-}
-
 // ----- transport -----
 
 pub fn toggle_playback(shared: &Shared) -> Result<(), String> {
