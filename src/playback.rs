@@ -160,6 +160,25 @@ pub fn current_title(shared: &Shared) -> Option<String> {
         .and_then(|session| session.as_ref().map(|session| session.title.clone()))
 }
 
+/// The quick menu only needs the episode queue, not a copy of every
+/// transport candidate and its headers.
+pub struct QueueView {
+    pub source: String,
+    pub items: Arc<[QueueItem]>,
+    pub current: Option<usize>,
+}
+
+pub fn jellyfin_queue(shared: &Shared) -> Option<QueueView> {
+    let session = shared.playback.lock().ok()?;
+    let session = session.as_ref()?;
+    let PlayOrigin::Jellyfin { source_id, .. } = &session.origin else { return None };
+    (!session.queue.is_empty()).then(|| QueueView {
+        source: source_id.clone(),
+        items: session.queue.clone(),
+        current: session.queue_index,
+    })
+}
+
 pub fn session_snapshot(shared: &Shared) -> Option<PlaybackSession> {
     shared.playback.lock().ok().and_then(|session| session.clone())
 }
@@ -713,15 +732,19 @@ pub fn on_state_changed(shared: &Shared, playing: bool) {
     );
 }
 
-pub fn on_time_tick(shared: &Shared, position: f64, duration: f64, playing: bool) {
+pub fn on_time_tick(shared: &Shared, uri: &str, position: f64, duration: f64, playing: bool) {
     let job = {
         let Ok(mut slot) = shared.playback.lock() else { return };
         let Some(session) = slot.as_mut() else { return };
+        // A source switch may have completed after the time pump released
+        // the engine. Never attribute its tick to the newly loaded source.
+        if session.event_uri != uri {
+            return;
+        }
         match &session.origin {
             PlayOrigin::Local => {
-                let event = session.event_uri.clone();
                 drop(slot);
-                shared.library.record_progress(&event, position, duration);
+                shared.library.record_progress(uri, position, duration);
                 return;
             }
             PlayOrigin::Custom { .. } => return,

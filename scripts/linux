@@ -37,7 +37,8 @@ if [[ ! -f "$ocio/.prepared-$stamp" ]]; then
     touch "$ocio/.prepared-$stamp"
 fi
 paths=$(jq -cn --arg g "$glass" --arg o "$ocio" '[$g,$o]')
-cargo --config "paths=$paths" "$command" --locked "$@"
+# Pass options to subcommands such as cargo-clippy as well as built-in commands.
+cargo "$command" --config "paths=$paths" --locked "$@"
 if [[ $command == build && " $* " == *" --release "* ]]; then
     if LC_ALL=C grep -aEq 'ocio_profile_version:[[:space:]]*[12]' "$target/release/era"; then
         echo "An embedded OpenColorIO profile was found" >&2

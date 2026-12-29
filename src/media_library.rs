@@ -203,6 +203,73 @@ pub struct LibraryView {
     pub series: Vec<SeriesView>,
 }
 
+impl LibraryView {
+    /// Finds a registered series by name, for matching a new folder's
+    /// parent folder to the series it probably belongs to.
+    pub fn series_id_by_name(&self, name: &str) -> Option<String> {
+        let name = name.trim().to_lowercase();
+        if name.is_empty() {
+            return None;
+        }
+        self.series
+            .iter()
+            .find(|series| series.name.trim().to_lowercase() == name)
+            .map(|series| series.id.clone())
+    }
+}
+
+/// The progress bars and resume buttons for one browser snapshot.
+/// Drawing a card never needs the library mutex.
+#[derive(Default)]
+pub struct ProgressView {
+    pub targets: HashMap<String, (String, f64, bool)>,
+    pub positions: BTreeMap<String, Progress>,
+}
+
+/// First in-progress episode, then the first unplayed one, then a rewatch.
+fn resume_target(series: &Series, positions: &BTreeMap<String, Progress>) -> Option<(String, f64, bool)> {
+    let mut fresh = None;
+    let mut items = series.entries.iter().flat_map(|entry| &entry.items);
+    let first = items.clone().next()?;
+    for item in &mut items {
+        match positions.get(&item.path) {
+            Some(progress) if progress.resumable() => return Some((item.path.clone(), progress.position, true)),
+            None if fresh.is_none() => fresh = Some(item),
+            _ => {}
+        }
+    }
+    Some((fresh.unwrap_or(first).path.clone(), 0.0, false))
+}
+
+/// Resume the current pass after a probe instead of rechecking every
+/// earlier file on disk before each new episode.
+#[derive(Default)]
+struct ProbeCursor {
+    series: usize,
+    entry: usize,
+    item: usize,
+}
+
+impl ProbeCursor {
+    fn next<'a>(&mut self, state: &'a Saved) -> Option<&'a MediaItem> {
+        loop {
+            let series = state.series.get(self.series)?;
+            if let Some(entry) = series.entries.get(self.entry) {
+                if let Some(item) = entry.items.get(self.item) {
+                    self.item += 1;
+                    return Some(item);
+                }
+                self.item = 0;
+                self.entry += 1;
+            } else {
+                self.item = 0;
+                self.entry = 0;
+                self.series += 1;
+            }
+        }
+    }
+}
+
 /// A file waiting for its metadata and thumbnail.
 pub struct ProbeTask {
     pub path: String,
@@ -240,6 +307,7 @@ pub struct LibraryStore {
     last_save: Mutex<u128>,
     saving: Mutex<()>,
     pending_progress: AtomicBool,
+    progress_version: AtomicU64,
     version: AtomicU64,
 }
 
@@ -276,6 +344,7 @@ impl LibraryStore {
             last_save: Mutex::new(0),
             saving: Mutex::new(()),
             pending_progress: AtomicBool::new(false),
+            progress_version: AtomicU64::new(0),
             version: AtomicU64::new(0),
         };
         if changed {
@@ -299,11 +368,11 @@ impl LibraryStore {
             let Ok(files) = scan_folder_checked(Path::new(&folder)) else { continue };
             let Ok(mut state) = self.state.lock() else { return };
             if let Some(entry) = state.series.iter_mut().flat_map(|series| &mut series.entries)
-                .find(|entry| entry.id == id && entry.folder == folder) {
-                if merge_scan(entry, files) {
-                    changed = true;
-                    self.bump();
-                }
+                .find(|entry| entry.id == id && entry.folder == folder)
+                && merge_scan(entry, files)
+            {
+                changed = true;
+                self.bump();
             }
         }
         if changed {
@@ -655,39 +724,18 @@ impl LibraryStore {
         }
     }
 
-    /// The episode to offer for a series: the first one in progress, else
-    /// the first unwatched one, else the first file for a rewatch. Returns
-    /// `(path, position, resuming)`.
-    pub fn resume_target(&self, series_id: &str) -> Option<(String, f64, bool)> {
-        let state = self.state.lock().ok()?;
-        let series = state.series.iter().find(|series| series.id == series_id)?;
-        let mut fresh: Option<String> = None;
-        for entry in &series.entries {
-            for item in &entry.items {
-                match state.progress.get(&item.path) {
-                    Some(progress)
-                        if !progress.finished
-                            && progress.position >= MIN_RESUME_SECONDS
-                            && (progress.duration <= 0.0
-                                || progress.position < progress.duration * FINISHED_RATIO) =>
-                    {
-                        return Some((item.path.clone(), progress.position, true));
-                    }
-                    Some(_) => {}
-                    None if fresh.is_none() => fresh = Some(item.path.clone()),
-                    None => {}
-                }
-            }
-        }
-        let path = fresh.or_else(|| {
-            series
-                .entries
-                .iter()
-                .flat_map(|entry| entry.items.iter())
-                .next()
-                .map(|item| item.path.clone())
-        })?;
-        Some((path, 0.0, false))
+    pub fn progress_version(&self) -> u64 {
+        self.progress_version.load(Ordering::Acquire)
+    }
+
+    /// Called by the browser worker, never from a paint callback.
+    pub fn progress_view(&self) -> ProgressView {
+        let Ok(state) = self.state.lock() else { return ProgressView::default() };
+        let targets = state.series.iter().filter_map(|series| {
+            let target = resume_target(series, &state.progress)?;
+            Some((series.id.clone(), target))
+        }).collect();
+        ProgressView { targets, positions: state.progress.clone() }
     }
 
     pub fn remove_series(&self, id: &str) {
@@ -808,6 +856,7 @@ impl LibraryStore {
             state.progress.insert(path.to_owned(), next);
         }
         self.pending_progress.store(true, Ordering::Release);
+        self.progress_version.fetch_add(1, Ordering::Release);
         let changed = previous.finished != finished
             || (previous.position - position).abs() > 0.25
             || now.saturating_sub(previous.updated) >= 5;
@@ -885,35 +934,34 @@ impl LibraryStore {
         cards
     }
 
-    /// The next file that needs a probe.
-    fn next_probe(&self, attempts: &HashMap<String, (u8, Instant)>) -> Option<ProbeTask> {
-        let state = self.state.lock().ok()?;
-        for series in &state.series {
-            for entry in &series.entries {
-                for item in &entry.items {
-                    if let Some((count, last)) = attempts.get(&item.path)
-                        && (*count >= 4 || last.elapsed() < PROBE_RETRY)
-                    {
-                        continue;
-                    }
-                    let mtime = file_mtime(&item.path);
-                    let thumb_current = if item.thumb_online {
-                        item.thumb.as_deref().is_some_and(|thumb| Path::new(thumb).is_file())
-                    } else {
-                        match (&item.thumb, mtime) {
-                            (Some(thumb), Some(mtime)) => {
-                                Path::new(thumb).is_file() && item.thumb_mtime == Some(mtime)
-                            }
-                            _ => false,
-                        }
-                    };
-                    if !item.probed || !thumb_current {
-                        return Some(ProbeTask { path: item.path.clone(), mtime });
-                    }
+    /// Copy only the fields needed for file checks. Never hold the
+    /// library mutex while checking the video or its thumbnail on disk.
+    fn next_probe(
+        &self,
+        cursor: &mut ProbeCursor,
+        attempts: &HashMap<String, (u8, Instant)>,
+    ) -> Option<ProbeTask> {
+        loop {
+            let (path, probed, thumb, online, modified) = {
+                let state = self.state.lock().ok()?;
+                let item = cursor.next(&state)?;
+                if let Some((count, last)) = attempts.get(&item.path)
+                    && (*count >= 4 || last.elapsed() < PROBE_RETRY)
+                {
+                    continue;
                 }
+                (item.path.clone(), item.probed, item.thumb.clone(), item.thumb_online, item.thumb_mtime)
+            };
+            if probed && online && thumb.as_deref().is_some_and(|p| Path::new(p).is_file()) {
+                continue;
+            }
+            let mtime = file_mtime(&path);
+            let current = probed && !online && mtime.is_some() && modified == mtime
+                && thumb.as_deref().is_some_and(|p| Path::new(p).is_file());
+            if !current {
+                return Some(ProbeTask { path, mtime });
             }
         }
-        None
     }
 
     /// Applies a finished probe. `thumb` is the saved thumbnail path.
@@ -1259,22 +1307,6 @@ impl LibraryStore {
         }
     }
 
-    /// Finds a registered series by name, for matching a new folder's
-    /// parent folder to the series it probably belongs to.
-    pub fn series_id_by_name(&self, name: &str) -> Option<String> {
-        let name = name.trim().to_lowercase();
-        if name.is_empty() {
-            return None;
-        }
-        self.state
-            .lock()
-            .ok()?
-            .series
-            .iter()
-            .find(|series| series.name.trim().to_lowercase() == name)
-            .map(|series| series.id.clone())
-    }
-
     /// Where a new thumbnail for `path` is cached.
     pub fn thumb_path(&self, path: &str) -> Option<String> {
         let dir = self.thumbs_dir.as_ref()?;
@@ -1556,6 +1588,8 @@ pub fn spawn_metadata_worker(shared: std::sync::Arc<crate::state::Shared>) {
         // slow file still gets its art without stalling the queue.
         shared.library.refresh_folders();
         let mut attempts = HashMap::new();
+        let mut cursor = ProbeCursor::default();
+        let mut pass_version = shared.library.version();
         let mut idle: Option<(u64, Instant)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(400));
@@ -1567,8 +1601,12 @@ pub fn spawn_metadata_worker(shared: std::sync::Arc<crate::state::Shared>) {
             {
                 continue;
             }
-            let Some(task) = shared.library.next_probe(&attempts) else {
-                idle = Some((version, Instant::now()));
+            let Some(task) = shared.library.next_probe(&mut cursor, &attempts) else {
+                // Folder edits can move an item before the cursor. Give it
+                // another pass before idling when the tree has changed.
+                cursor = ProbeCursor::default();
+                idle = (pass_version == version).then(|| (version, Instant::now()));
+                pass_version = version;
                 continue;
             };
             idle = None;
@@ -1914,11 +1952,11 @@ mod tests {
         store.add_folder(&SeriesTarget::New("Show".into()), EntryKind::Season, dir.to_str().unwrap())
             .unwrap();
         let mut attempts = HashMap::from([(first.clone(), (1, Instant::now()))]);
-        assert_eq!(store.next_probe(&attempts).unwrap().path, second);
+        assert_eq!(store.next_probe(&mut ProbeCursor::default(), &attempts).unwrap().path, second);
         attempts.insert(second, (4, Instant::now() - PROBE_RETRY));
-        assert!(store.next_probe(&attempts).is_none());
+        assert!(store.next_probe(&mut ProbeCursor::default(), &attempts).is_none());
         attempts.insert(first.clone(), (1, Instant::now() - PROBE_RETRY));
-        assert_eq!(store.next_probe(&attempts).unwrap().path, first);
+        assert_eq!(store.next_probe(&mut ProbeCursor::default(), &attempts).unwrap().path, first);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -178,9 +178,9 @@ fn native_picture_survives_pause_overlays_transparency_and_clear() {
         show(color);
         head.step(&mut app, 0.016, &[]);
         // Native-size opaque output must cover the border, without dithering.
-        assert!(head.pixels().chunks_exact(4).all(|p| p == color));
+        assert!(head.pixels().as_chunks::<4>().0.iter().all(|p| *p == color));
         head.step(&mut app, 0.016, &[]);
-        assert!(head.pixels().chunks_exact(4).all(|p| p == color));
+        assert!(head.pixels().as_chunks::<4>().0.iter().all(|p| *p == color));
     }
     // A new image in the UI and a paused frame must still get the right IDs.
     let icon = head.ctx.add_image(1, 1, vec![0xff; 4]);

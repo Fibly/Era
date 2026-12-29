@@ -728,7 +728,7 @@ fn season_view(
                 return;
             };
             let scope = ui.make_id(("episodes", source, series_id, season_id));
-            super::episode_list::show(
+            super::rows::episodes(
                 ui, scope, 0, season.episodes.len(), |_| EPISODE_HEIGHT,
                 |ui, index, response| episode_row(
                     ui, state, &season.episodes[index], index, response, source, actions,

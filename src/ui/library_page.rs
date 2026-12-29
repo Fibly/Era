@@ -87,6 +87,8 @@ pub enum Action {
 /// State that outlives a single frame.
 #[derive(Default)]
 pub struct LibraryUi {
+    pub progress: crate::media_library::ProgressView,
+    pub loading: bool,
     thumbnails: artwork::Thumbnails,
     /// The series context while the "season or movie?" choice is open.
     pick_kind: Option<Option<String>>,
@@ -922,12 +924,12 @@ fn content_view(
         Nav::Home => home_view(ui, rect, shared, view, continue_cards, state, actions),
         Nav::Continue => continue_view(ui, rect, shared, continue_cards, state, actions),
         Nav::Series(id) => match view.series.iter().find(|s| s.id == id) {
-            Some(series) => series_view(ui, rect, shared, series, state, actions),
+            Some(series) => series_view(ui, rect, series, state, actions),
             None => state.nav = Nav::Home,
         },
         Nav::Season { series, entry } => match view.series.iter().find(|s| s.id == series) {
             Some(series) => match series.entries.iter().find(|e| e.id == entry) {
-                Some(entry) => season_view(ui, rect, shared, series, entry, state, actions),
+                Some(entry) => season_view(ui, rect, series, entry, state, actions),
                 None => state.nav = Nav::Series(series.id.clone()),
             },
             None => state.nav = Nav::Home,
@@ -1089,6 +1091,10 @@ fn home_view(
     ui.in_rect("home.body", body, |ui| {
         let has_sources = shared.sources.snapshot().iter().any(|source| source.is_jellyfin());
         if view.series.is_empty() && !has_sources {
+            if state.loading {
+                ui.secondary("Loading library…");
+                return;
+            }
             empty_state(ui, state);
             return;
         }
@@ -1097,9 +1103,7 @@ fn home_view(
                 ui.strong("Continue watching");
                 ui.space(8.0);
                 let card_w = fit_card_width(ui.available_width());
-                card_row(ui, state, continue_cards, "library.continue", card_w, actions, |card| {
-                    shared.library.progress_for(&card.path)
-                });
+                card_row(ui, state, continue_cards, "library.continue", card_w, actions);
                 ui.space(14.0);
             }
             if !view.series.is_empty() {
@@ -1259,7 +1263,6 @@ fn continue_view(
                                 state,
                                 card,
                                 card_w,
-                                shared.library.progress_for(&card.path),
                                 actions,
                             );
                             ui.space(CARD_GAP);
@@ -1281,7 +1284,6 @@ fn continue_view(
 fn series_view(
     ui: &mut Ui,
     rect: Rect,
-    shared: &Arc<Shared>,
     series: &SeriesView,
     state: &mut LibraryUi,
     actions: &mut Vec<Action>,
@@ -1314,7 +1316,7 @@ fn series_view(
     let float_st = TextStyle::new(12.5).weight(Weight::Medium);
     let back_layout = ui.layout_text("Library", &float_st);
     let add_layout = ui.layout_text("Add a film", &float_st);
-    let target = shared.library.resume_target(&series.id);
+    let target = state.progress.targets.get(&series.id).cloned();
     let resume_label = match &target {
         Some((_, position, true)) => format!("Resume {}", crate::ui::format_time(*position)),
         _ => "Play".to_string(),
@@ -1490,9 +1492,7 @@ fn series_view(
                 ui.space(6.0);
                 // Each row keeps its own scroll position.
                 ui.scope_id(Id::new(entry.id.as_str()), |ui| {
-                    card_row(ui, state, &entry.items, "library.row", card_w, actions, |card| {
-                        shared.library.progress_for(&card.path)
-                    });
+                    card_row(ui, state, &entry.items, "library.row", card_w, actions);
                 });
                 ui.space(10.0);
             }
@@ -1674,7 +1674,6 @@ fn entry_meta_line(entry: &EntryView) -> String {
 fn season_view(
     ui: &mut Ui,
     rect: Rect,
-    shared: &Arc<Shared>,
     series: &SeriesView,
     entry: &EntryView,
     state: &mut LibraryUi,
@@ -1717,12 +1716,12 @@ fn season_view(
                 ui.space(12.0);
             }
             let scope = ui.make_id(("episodes", &entry.id));
-            super::episode_list::show(
+            super::rows::episodes(
                 ui, scope, entry.revision, entry.items.len(),
                 |i| episode_height(&entry.items[i]),
                 |ui, position, response| episode_row(
                     ui, state, &entry.items[position], position, response,
-                    entry.kind == EntryKind::Season, &shared.library, actions,
+                    entry.kind == EntryKind::Season, actions,
                 ),
             );
             ui.space(16.0);
@@ -1864,7 +1863,6 @@ fn card_row(
     scroll_id: &'static str,
     card_w: f32,
     actions: &mut Vec<Action>,
-    progress: impl Fn(&ItemCard) -> Option<crate::media_library::Progress>,
 ) {
     let row_h = thumb_h(card_w) + LABEL_H;
     strip::hstrip(ui, scroll_id, cards.len(), card_w, CARD_GAP, row_h, |ui, index| {
@@ -1873,7 +1871,6 @@ fn card_row(
             state,
             &cards[index],
             card_w,
-            progress(&cards[index]),
             actions,
         );
     });
@@ -1891,7 +1888,6 @@ fn show_card(
     state: &mut LibraryUi,
     card: &ItemCard,
     card_w: f32,
-    progress: Option<crate::media_library::Progress>,
     actions: &mut Vec<Action>,
 ) {
     let thumb_h = thumb_h(card_w);
@@ -1918,7 +1914,7 @@ fn show_card(
     let title_layout = ui.layout_text(&title, &title_style);
     let detail_layout = ui.layout_text(&detail, &detail_style);
     let image = state.thumbnails.thumbnail(ui.ctx, card.thumb.as_deref());
-    let fraction = progress_fraction(progress);
+    let fraction = progress_fraction(state.progress.positions.get(&card.path).copied());
 
     let dark = ui.surface.darkness() > 0.5;
     let placeholder = if dark { Color::white(0.07) } else { Color::black(0.06) };
@@ -2014,7 +2010,6 @@ fn episode_height(card: &ItemCard) -> f32 {
 /// One row in a season: small thumbnail with its progress bar, the episode
 /// number and title, the detail line and an optional overview. Clicking plays
 /// the file.
-#[allow(clippy::too_many_arguments)]
 fn episode_row(
     ui: &mut Ui,
     state: &mut LibraryUi,
@@ -2022,7 +2017,6 @@ fn episode_row(
     position: usize,
     response: Response,
     numbered: bool,
-    library: &crate::media_library::LibraryStore,
     actions: &mut Vec<Action>,
 ) {
     const THUMB_W: f32 = 160.0;
@@ -2038,7 +2032,7 @@ fn episode_row(
     if !response.clicked && !response.rect.intersects(&ui.clip) {
         return;
     }
-    let progress = library.progress_for(&card.path);
+    let progress = state.progress.positions.get(&card.path).copied();
     if response.hovered {
         ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
     }

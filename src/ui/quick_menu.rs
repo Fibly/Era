@@ -21,10 +21,11 @@ fn playlist_rows<'a, T>(
         return None;
     }
     let height = ui.ctx.theme.control_height * 0.8; // Button::small
-    ScrollArea::new().id("quick-playlist").height(148.0).show_rows(ui, height, items.len(), |ui, range| {
+    ScrollArea::new().id("quick-playlist").height(148.0).show(ui, |ui| {
         let style = TextStyle::new(12.0).weight(Weight::Medium);
         let mut clicked = None;
-        for index in range {
+        let scope = ui.make_id("playlist-item");
+        super::rows::show(ui, scope, height.to_bits() as u64, items.len(), 0.0, |_| height, |ui, index, id| {
             let item = &items[index];
             let label = title(item);
             let selected;
@@ -35,14 +36,11 @@ fn playlist_rows<'a, T>(
                 label
             };
             let name = crate::ui::ellipsize(ui.ctx, name, &style, ui.available_width() - 26.0);
-            let button = rust_glass::widgets::button::Button::new(&name)
-                .id(ui.make_id(("playlist-item", index)))
-                .small()
-                .plain();
+            let button = rust_glass::widgets::button::Button::new(&name).id(id).small().plain();
             if ui.add(button).clicked() {
                 clicked = Some(item);
             }
-        }
+        });
         clicked
     })
 }
@@ -78,19 +76,9 @@ pub fn settings_menu(ctx: &mut Context, shared: &Arc<Shared>, anchor: Rect, open
                 // A Jellyfin session carries its own queue — the episodes of
                 // the series autoplay walks — so it takes the panel's place
                 // while one is playing.
-                let jellyfin_queue = crate::playback::session_snapshot(shared).and_then(|session| {
-                    match session.origin {
-                        crate::playback::PlayOrigin::Jellyfin { source_id, .. }
-                            if !session.queue.is_empty() =>
-                        {
-                            Some((source_id, session.queue, session.queue_index))
-                        }
-                        _ => None,
-                    }
-                });
-                let request = if let Some((source_id, queue, current)) = jellyfin_queue {
-                    playlist_rows(ui, &queue, current, |item| &item.title).map(|item| {
-                        crate::playback::PlayRequest::jellyfin(&source_id, &item.item_id, &item.title)
+                let request = if let Some(queue) = crate::playback::jellyfin_queue(shared) {
+                    playlist_rows(ui, &queue.items, queue.current, |item| &item.title).map(|item| {
+                        crate::playback::PlayRequest::jellyfin(&queue.source, &item.item_id, &item.title)
                     })
                 } else {
                     let playlist = shared.playlist.lock().map(|p| p.clone()).unwrap_or_default();

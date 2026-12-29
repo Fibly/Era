@@ -2,6 +2,8 @@
 //! frame to the reusable components in `ui/`. All custom elements live in
 //! their own modules; this file only orchestrates.
 
+mod library_jobs;
+
 use crate::player;
 use crate::player::transport::{Action, submit};
 use crate::settings::GlassSettings;
@@ -56,8 +58,7 @@ pub struct EraApp {
     library_ui: library_page::LibraryUi,
     library_view: crate::media_library::LibraryView,
     library_cards: Vec<crate::media_library::ItemCard>,
-    library_seen: u64,
-    library_snapshot_at: f64,
+    library_jobs: library_jobs::LibraryJobs,
     folder_pick:
         Option<(Option<String>, crate::media_library::EntryKind, mpsc::Receiver<Option<std::path::PathBuf>>)>,
 }
@@ -99,8 +100,7 @@ impl EraApp {
             library_ui: library_page::LibraryUi::default(),
             library_view: crate::media_library::LibraryView::default(),
             library_cards: Vec::new(),
-            library_seen: 0,
-            library_snapshot_at: 0.0,
+            library_jobs: Default::default(),
             folder_pick: None,
         }
     }
@@ -544,16 +544,9 @@ impl EraApp {
     /// Re-snapshots the library store when it changed or on a slow timer, so
     /// "Continue watching" keeps up with progress recorded during playback.
     fn refresh_library(&mut self, ctx: &mut Context) {
-        let version = self.shared.library.version();
-        let changed = version != self.library_seen || self.library_snapshot_at == 0.0;
-        if changed {
-            self.library_seen = version;
-            self.library_view = self.shared.library.view();
-        }
-        if changed || ctx.time - self.library_snapshot_at > LIBRARY_REFRESH {
-            self.library_snapshot_at = ctx.time;
-            self.library_cards = self.shared.library.continue_watching(crate::media_library::CONTINUE_LIMIT);
-        }
+        self.library_jobs.refresh(
+            &self.shared, ctx, &mut self.library_ui, &mut self.library_view, &mut self.library_cards,
+        );
         if let Some((series, kind, receiver)) = &self.folder_pick {
             match receiver.try_recv() {
                 Ok(Some(path)) => {
@@ -567,11 +560,11 @@ impl EraApp {
                     // that series.
                     let suggested = crate::media_library::infer_series_name(&path);
                     let series =
-                        context.or_else(|| self.shared.library.series_id_by_name(&suggested));
+                        context.or_else(|| self.library_view.series_id_by_name(&suggested));
                     self.library_ui.begin_add(path, series, suggested, kind);
                 }
-                Ok(None) => self.folder_pick = None,
-                Err(_) => {}
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => self.folder_pick = None,
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
     }
@@ -590,10 +583,12 @@ impl EraApp {
                         crate::media_library::EntryKind::Season,
                         receiver,
                     ));
+                    let shared = self.shared.clone();
                     std::thread::spawn(move || {
                         let picked =
                             rfd::FileDialog::new().set_title("Choose a season folder").pick_folder();
                         let _ = sender.send(picked);
+                        shared.wake();
                     });
                 }
                 library_page::Action::PickMovieFile { series } => {
@@ -603,31 +598,36 @@ impl EraApp {
                         crate::media_library::EntryKind::Movie,
                         receiver,
                     ));
+                    let shared = self.shared.clone();
                     std::thread::spawn(move || {
                         let picked = player::media_file_dialog("Choose a movie").pick_file();
                         let _ = sender.send(picked);
+                        shared.wake();
                     });
                 }
                 library_page::Action::Add { series, new_name, kind, path } => {
-                    let target = match &series {
-                        Some(id) => crate::media_library::SeriesTarget::Existing(id.clone()),
-                        None => crate::media_library::SeriesTarget::New(new_name.clone()),
-                    };
-                    match self.shared.library.add_folder(&target, kind, &path) {
-                        Ok(()) => self
-                            .shared
-                            .notify("Added to library", Some(crate::library::file_name(&path))),
-                        Err(error) => self.shared.toast(
-                            ToastIcon::Warning,
-                            "Could not add to the library",
-                            Some(error),
-                        ),
-                    }
+                    self.library_jobs.submit(&self.shared, move |shared| {
+                        let target = match series {
+                            Some(id) => crate::media_library::SeriesTarget::Existing(id),
+                            None => crate::media_library::SeriesTarget::New(new_name),
+                        };
+                        match shared.library.add_folder(&target, kind, &path) {
+                            Ok(()) => shared
+                                .notify("Added to library", Some(crate::library::file_name(&path))),
+                            Err(error) => shared.toast(
+                                ToastIcon::Warning,
+                                "Could not add to the library",
+                                Some(error),
+                            ),
+                        }
+                    });
                     self.library_ui.close_add();
                 }
                 library_page::Action::CancelAdd => self.library_ui.close_add(),
                 library_page::Action::RenameSeries { id, name } => {
-                    self.shared.library.rename_series(&id, &name);
+                    self.library_jobs.submit(&self.shared, move |shared| {
+                        shared.library.rename_series(&id, &name);
+                    });
                     self.library_ui.close_rename();
                 }
                 library_page::Action::CancelRename => self.library_ui.close_rename(),
@@ -665,34 +665,46 @@ impl EraApp {
                     ));
                 }
                 library_page::Action::MarkJellyfinPlayed { source, item_id } => {
-                    self.shared.jellyfin.mark_played(&source, &item_id);
-                    self.shared.notify("Marked as played", None);
+                    self.library_jobs.submit(&self.shared, move |shared| {
+                        shared.jellyfin.mark_played(&source, &item_id);
+                        shared.notify("Marked as played", None);
+                    });
                 }
                 library_page::Action::MarkJellyfinUnplayed { source, item_id } => {
-                    self.shared.jellyfin.mark_unplayed(&source, &item_id);
-                    self.shared.notify("Marked as unplayed", None);
+                    self.library_jobs.submit(&self.shared, move |shared| {
+                        shared.jellyfin.mark_unplayed(&source, &item_id);
+                        shared.notify("Marked as unplayed", None);
+                    });
                 }
                 library_page::Action::RemoveSeries(id) => {
-                    self.shared.library.remove_series(&id);
-                    self.shared.notify("Series removed", None);
+                    self.library_jobs.submit(&self.shared, move |shared| {
+                        shared.library.remove_series(&id);
+                        shared.notify("Series removed", None);
+                    });
                 }
                 library_page::Action::RemoveEntry { series, entry } => {
-                    self.shared.library.remove_entry(&series, &entry);
-                    self.shared.notify("Folder removed", None);
+                    self.library_jobs.submit(&self.shared, move |shared| {
+                        shared.library.remove_entry(&series, &entry);
+                        shared.notify("Folder removed", None);
+                    });
                 }
                 library_page::Action::RefreshEntry { series, entry } => {
-                    match self.shared.library.refresh_entry(&series, &entry) {
-                        Ok(true) => self.shared.notify("Folder refreshed", None),
-                        Ok(false) => self.shared.notify("Folder already up to date", None),
-                        Err(error) => self.shared.toast(
-                            ToastIcon::Warning,
-                            "Could not refresh folder",
-                            Some(error),
-                        ),
-                    }
+                    self.library_jobs.submit(&self.shared, move |shared| {
+                        match shared.library.refresh_entry(&series, &entry) {
+                            Ok(true) => shared.notify("Folder refreshed", None),
+                            Ok(false) => shared.notify("Folder already up to date", None),
+                            Err(error) => shared.toast(
+                                ToastIcon::Warning,
+                                "Could not refresh folder",
+                                Some(error),
+                            ),
+                        }
+                    });
                 }
                 library_page::Action::ReorderEntries { series, order } => {
-                    self.shared.library.reorder_entries(&series, &order);
+                    self.library_jobs.submit(&self.shared, move |shared| {
+                        shared.library.reorder_entries(&series, &order);
+                    });
                 }
             }
         }

@@ -130,6 +130,7 @@ pub fn shutdown(shared: &Shared) {
     shared.transport.close();
     crate::playback::on_shutdown(shared);
     shared.sequence.stop();
+    shared.settings.flush();
     shared.library.flush();
     if let Ok(mut runtime) = shared.runtime.lock() {
         if let Err(error) = runtime.shutdown() {
@@ -1080,6 +1081,7 @@ fn spawn_time_pump(shared: Arc<Shared>) {
             let mut advance_from = None;
             let mut finished = false;
             let mut finished_position = 0.0;
+            let mut progress = None;
             let time_changed = {
                 // A seek holds the lock while it flushes; skip that tick.
                 let Ok(runtime) = shared.runtime.try_lock() else {
@@ -1094,14 +1096,11 @@ fn spawn_time_pump(shared: Arc<Shared>) {
                     position: runtime.position().as_micros() as f64 / 1_000_000.0,
                     duration: info.duration_micros.unwrap_or(0) as f64 / 1_000_000.0,
                 });
-                // Local library progress, or throttled Jellyfin progress.
-                if let Some(time) = time.as_ref() {
-                    crate::playback::on_time_tick(
-                        &shared,
-                        time.position,
-                        time.duration,
-                        runtime.playback_state() == PlaybackState::Playing,
-                    );
+                // Persisting progress can involve a network-mounted home
+                // directory. Carry the source with the time and release the
+                // engine before doing any reporting or filesystem work.
+                if let Some(time) = time {
+                    progress = Some((current.clone(), time, runtime.playback_state() == PlaybackState::Playing));
                 }
                 // After demuxer EOF, a clock that stops advancing means
                 // playback has drained to the end.
@@ -1153,6 +1152,9 @@ fn spawn_time_pump(shared: Arc<Shared>) {
                     false
                 }
             };
+            if let Some((uri, time, playing)) = progress {
+                crate::playback::on_time_tick(&shared, &uri, time.position, time.duration, playing);
+            }
             if shared.buffering.load(Ordering::Acquire) && !finished {
                 buffering_ticks += 1;
                 // 11 seconds of a stalled remote stream: move to the next
