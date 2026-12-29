@@ -93,7 +93,7 @@ pub fn file_name(path: &str) -> String {
 
 /// Precompute one sortable key per file. Significant digit length sorts
 /// arbitrarily long numbers correctly without integer parsing.
-fn natural_key(text: &str) -> Vec<(u8, usize, String)> {
+pub(crate) fn natural_key(text: &str) -> Vec<(u8, usize, String)> {
     let mut runs: Vec<(u8, usize, String)> = Vec::new();
     for character in text.to_lowercase().chars() {
         let digit = character.is_ascii_digit();
@@ -112,10 +112,6 @@ fn natural_key(text: &str) -> Vec<(u8, usize, String)> {
         }
     }
     runs
-}
-
-pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    natural_key(a).cmp(&natural_key(b))
 }
 
 /// Identifies a track by the metadata that stays stable between episodes.
@@ -442,7 +438,7 @@ mod tests {
 
     #[test]
     fn natural_order_handles_numbers() {
-        assert_eq!(natural_cmp("ep 2.mkv", "ep 10.mkv"), Ordering::Less);
+        assert_eq!(natural_key("ep 2.mkv").cmp(&natural_key("ep 10.mkv")), Ordering::Less);
     }
 
     #[test]
