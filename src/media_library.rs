@@ -1494,7 +1494,7 @@ const PROBE_RETRY: Duration = Duration::from_secs(30);
 pub fn spawn_metadata_worker(shared: std::sync::Arc<crate::state::Shared>) {
     use ffmpeg_next as ffmpeg;
     std::thread::spawn(move || {
-        let _ = ffmpeg::init();
+        let _ = media_playback_engine::init_ffmpeg();
         // Failed files are retried on a cooldown a few times per session
         // before being left for the next launch, so a transiently busy or
         // slow file still gets its art without stalling the queue.

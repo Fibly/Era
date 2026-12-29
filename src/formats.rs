@@ -92,7 +92,7 @@ pub fn media_extensions() -> &'static [String] {
         }
         // Formats are auto-registered in modern FFmpeg, but init is cheap and
         // idempotent, so ask for it before walking the registry.
-        let _ = ffmpeg_next::init();
+        let _ = media_playback_engine::init_ffmpeg();
         unsafe {
             let mut iterator: *mut c_void = std::ptr::null_mut();
             loop {

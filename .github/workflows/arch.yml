@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: moonshift-studio/Photon
-          ref: a29b9467f6bcb2c66cdfffc20a77ab54ba54a9d9
+          ref: 5bf5437517a25a98839f674830242a82554cff8f
           path: Video Rendering Pipeline
           persist-credentials: false
       - name: Test, build and package as an unprivileged user

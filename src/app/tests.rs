@@ -326,5 +326,17 @@ fn hiding_controls_cannot_wake_themselves_under_a_parked_pointer() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", era_stream_uploads))]
 mod render;
+
+#[test]
+fn engine_can_restart_without_an_audio_endpoint() {
+    // Headless Windows runners often have no default playback device.
+    // Exercise real device discovery and the silent FFmpeg fallback too.
+    for attempt in 1..=3 {
+        eprintln!("Opening media engine {attempt}");
+        let mut wiring = player::build_engine();
+        eprintln!("Closing media engine {attempt}");
+        wiring.runtime.shutdown().unwrap();
+    }
+}

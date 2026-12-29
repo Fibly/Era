@@ -37,6 +37,10 @@ try {
         $override = 'paths = ["' + $target.Replace('\','/') + '"]'
     }
     $configPath = Join-Path $target 'external-only.toml'
+    if ($Test) {
+        # Do not inherit the editor's opt-level 3 for all dependencies.
+        $override += "`n[profile.test.package.'*']`nopt-level = 1`n"
+    }
     [IO.File]::WriteAllText($configPath, $override)
     if ($Test) {
         # Exercise the patched renderer and Windows first-picture code with
@@ -44,8 +48,20 @@ try {
         $previousFlags = $env:RUSTFLAGS
         try {
             $env:RUSTFLAGS = "$previousFlags --cfg era_stream_uploads"
-            cargo --config $configPath test --locked --bin era -- --test-threads=1
-            if ($LASTEXITCODE -ne 0) { throw 'Era tests failed.' }
+            $started = Get-Date
+            cargo --config $configPath test --locked --bin era -- --test-threads=1 --nocapture
+            if ($LASTEXITCODE -eq 0) {
+                cargo --config $configPath test --locked --bin era -- --ignored replaces_resizes_and_clears returns_only_completed native_picture_survives --test-threads=1 --nocapture
+            }
+            if ($LASTEXITCODE -ne 0) {
+                # An exception in a native backend may terminate the harness
+                # before Rust can print a failure. Report only the app, DLL,
+                # exception code and offset for the failing test executable.
+                Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000; StartTime=$started} -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Properties[0].Value -like 'era-*.exe' } |
+                    ForEach-Object { Write-Host "Windows application error" $_.Properties[0,3,6,7].Value }
+                throw 'Era tests failed.'
+            }
         } finally { $env:RUSTFLAGS = $previousFlags }
         return
     }

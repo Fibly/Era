@@ -151,7 +151,7 @@ the same revision with [shared decoded frames](https://github.com/moonshift-stud
 From the Era directory in PowerShell run
 
 ```powershell
-git -C "../Video Rendering Pipeline" fetch origin a29b9467f6bcb2c66cdfffc20a77ab54ba54a9d9
+git -C "../Video Rendering Pipeline" fetch origin 5bf5437517a25a98839f674830242a82554cff8f
 git -C "../Video Rendering Pipeline" checkout --detach FETCH_HEAD
 ./scripts/build-player.ps1
 ```
