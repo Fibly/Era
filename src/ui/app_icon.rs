@@ -4,10 +4,12 @@ use image::{ImageFormat, RgbaImage, imageops};
 use rust_glass::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::WindowsAndMessaging::*,
 };
+#[cfg(windows)]
 use windows::core::HSTRING;
 
 const SIZE: u32 = 256;
@@ -49,7 +51,9 @@ pub struct AppIcon {
     pending: Option<mpsc::Receiver<Option<IconResult>>>,
     image: Option<ImageId>,
     // Windows returns the old small and large handles. They belong to winit.
+    #[cfg(windows)]
     originals: Option<[isize; 2]>,
+    #[cfg(windows)]
     owned: Option<isize>,
 }
 
@@ -101,11 +105,14 @@ impl AppIcon {
         let Some(result) = result else { return };
         match result {
             Ok(image) => {
+                #[cfg(target_os = "linux")]
+                crate::window_frame::icon(image.clone().into_raw(), image.width(), image.height());
                 let id = ctx.add_image(image.width(), image.height(), image.into_raw());
                 if let Some(old) = self.image.replace(id) {
                     ctx.remove_image(old);
                 }
                 ctx.set(Id::new("era.custom-icon"), self.image);
+                #[cfg(windows)]
                 self.install(shared);
             }
             Err(error) => shared.toast(ToastIcon::Warning, "Could not load icon", Some(error)),
@@ -113,6 +120,7 @@ impl AppIcon {
         ctx.request_repaint();
     }
 
+    #[cfg(windows)]
     fn install(&mut self, shared: &Shared) {
         let Some(path) = self.path.as_ref() else {
             return;
@@ -162,6 +170,11 @@ impl AppIcon {
             ctx.remove_image(old);
         }
         ctx.set(Id::new("era.custom-icon"), self.image);
+        #[cfg(target_os = "linux")]
+        if let Some(icon) = crate::ui::brand::window_icon() {
+            crate::window_frame::icon(icon.rgba, icon.width, icon.height);
+        }
+        #[cfg(windows)]
         if let Some(originals) = self.originals.take() {
             set_icons(HWND(shared.hwnd() as *mut _), originals);
             self.release();
@@ -169,6 +182,7 @@ impl AppIcon {
         ctx.request_repaint();
     }
 
+    #[cfg(windows)]
     fn release(&mut self) {
         if let Some(icon) = self.owned.take() {
             unsafe {
@@ -178,6 +192,7 @@ impl AppIcon {
     }
 }
 
+#[cfg(windows)]
 fn set_icons(hwnd: HWND, handles: [isize; 2]) -> [isize; 2] {
     [ICON_SMALL, ICON_BIG].map(|size| unsafe {
         SendMessageW(
@@ -190,6 +205,7 @@ fn set_icons(hwnd: HWND, handles: [isize; 2]) -> [isize; 2] {
     })
 }
 
+#[cfg(windows)]
 impl Drop for AppIcon {
     fn drop(&mut self) {
         self.release();

@@ -1553,7 +1553,7 @@ mod tests {
         assert_eq!(clean_title_and_year("Show (2020)"), ("Show".into(), Some(2020)));
         assert_eq!(clean_title_and_year("Blade Runner 2049"), ("Blade Runner 2049".into(), None));
         assert_eq!(clean_title_and_year("2001 A Space Odyssey"), ("2001 A Space Odyssey".into(), None));
-        assert_eq!(clean_title_and_year(r"C:\Movies\Heat (1995)\Heat.1995.mkv"), ("Heat".into(), Some(1995)));
+        assert_eq!(clean_title_and_year("C:/Movies/Heat (1995)/Heat.1995.mkv"), ("Heat".into(), Some(1995)));
     }
 
     #[test]

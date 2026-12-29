@@ -1151,6 +1151,7 @@ dependencies = [
  "ocio",
  "rayon",
  "rfd",
+ "ring",
  "rust-glass",
  "rustls",
  "serde",

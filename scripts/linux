@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Use private Cargo path overrides, never edit the Cargo registry.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+command=${1:-build}
+if (( $# )); then shift; fi
+meta=$(cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu)
+target=$(jq -r .target_directory <<< "$meta")
+prepare() {
+    local name=$1 version=$2 source dir
+    source=$(jq -er --arg n "$name" --arg v "$version" \
+        '.packages[] | select(.name == $n and .version == $v) | .manifest_path' <<< "$meta") ||
+        { echo "Review Linux patches for $name (expected $version)" >&2; exit 1; }
+    dir="$target/linux-$name-$version-$stamp"
+    if [[ -f "$dir/.prepared-$stamp" ]]; then echo "$dir"; return; fi
+    mkdir -p "$dir"
+    cp -R "${source%/*}/src" "$source" "$dir/"
+    if [[ $name == rust-glass ]]; then cp "${source%/*}"/{GUIDE,README}.md "$dir/"; fi
+    echo "$dir"
+}
+stamp=$(cat scripts/linux scripts/glass-linux.patch | sha256sum | cut -d' ' -f1)
+glass=$(prepare rust-glass 0.4.0)
+ocio=$(prepare ocio 0.3.1)
+if [[ ! -f "$glass/.prepared-$stamp" ]]; then
+    git -C "$glass" apply --no-index "$PWD/scripts/glass-linux.patch"
+    touch "$glass/.prepared-$stamp"
+fi
+# Same external-profile-only workaround as build-player.ps1.
+if [[ ! -f "$ocio/.prepared-$stamp" ]]; then
+    for file in "$ocio"/src/ops/{grading_primary.rs,lut1d/mod.rs}; do
+        grep -q 'Config::create_raw()' "$file"
+        sed -i 's/Config::create_raw()/Config::new()/g' "$file"
+    done
+    touch "$ocio/.prepared-$stamp"
+fi
+paths=$(jq -cn --arg g "$glass" --arg o "$ocio" '[$g,$o]')
+cargo --config "paths=$paths" "$command" --locked "$@"
+if [[ $command == build && " $* " == *" --release "* ]]; then
+    if LC_ALL=C grep -aEq 'ocio_profile_version:[[:space:]]*[12]' "$target/release/era"; then
+        echo "An embedded OpenColorIO profile was found" >&2
+        exit 1
+    fi
+fi

@@ -2,7 +2,7 @@
 //!
 //! The store lives in `sources.json` under the app data directory. Jellyfin
 //! access tokens and custom HTTP header values are encrypted at rest with
-//! Windows DPAPI so a copied file does not leak credentials. A secret that
+//! Windows DPAPI or a Linux desktop keyring so a copied file does not leak credentials. A secret that
 //! cannot be decrypted (for example after a Windows profile change) stays
 //! invalid and the source asks the user to sign in again instead of making
 //! the whole store unreadable.
@@ -15,21 +15,34 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
+#[path = "linux/keyring.rs"]
+mod keyring;
+#[cfg(target_os = "linux")]
+use keyring::{protect, unprotect};
+#[cfg(target_os = "linux")]
+pub use keyring::take_keyring_warning;
+
+#[cfg(target_os = "linux")]
+const PREFIX: &str = "keyring-v1:";
+#[cfg(windows)]
 const PREFIX: &str = "dpapi:";
 const STORE_VERSION: u32 = 1;
 
-/// A string encrypted at rest with Windows DPAPI.
+/// A string protected by the current user’s credential store.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Secret {
     plain: String,
     valid: bool,
+    // Preserve unreadable ciphertext across unrelated settings changes.
+    unavailable: Option<String>,
 }
 
 impl Secret {
     pub fn new(value: impl Into<String>) -> Self {
         let plain = value.into();
         let valid = !plain.is_empty();
-        Self { plain, valid }
+        Self { plain, valid, unavailable: None }
     }
 
     pub fn expose(&self) -> &str {
@@ -65,6 +78,9 @@ impl From<&str> for Secret {
 
 impl Serialize for Secret {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(value) = &self.unavailable {
+            return serializer.serialize_str(value);
+        }
         if self.plain.is_empty() {
             return serializer.serialize_str("");
         }
@@ -84,21 +100,18 @@ impl<'de> Deserialize<'de> for Secret {
         if text.is_empty() {
             return Ok(Self::default());
         }
-        let Some(encoded) = text.strip_prefix(PREFIX) else {
-            // Older or hand-written stores may hold a plain token. Accept it,
-            // and it will be encrypted on the next save.
+        if let Some(encoded) = text.strip_prefix(PREFIX) {
+            if let Ok(blob) = base64::engine::general_purpose::STANDARD.decode(encoded)
+                && let Some(bytes) = unprotect(&blob)
+                && let Ok(plain) = String::from_utf8(bytes)
+            {
+                return Ok(Self::new(plain));
+            }
+        } else if !text.starts_with("dpapi:") && !text.starts_with("keyring-v1:") {
+            // Upgrade legacy plaintext on the next save.
             return Ok(Self::new(text));
-        };
-        let Ok(blob) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
-            return Ok(Self { plain: String::new(), valid: false });
-        };
-        match unprotect(&blob) {
-            Some(bytes) => match String::from_utf8(bytes) {
-                Ok(plain) => Ok(Self::new(plain)),
-                Err(_) => Ok(Self { plain: String::new(), valid: false }),
-            },
-            None => Ok(Self { plain: String::new(), valid: false }),
         }
+        Ok(Self { unavailable: Some(text), ..Self::default() })
     }
 }
 
@@ -161,16 +174,6 @@ fn unprotect(bytes: &[u8]) -> Option<Vec<u8>> {
         let _ = LocalFree(windows::Win32::Foundation::HLOCAL(output.pbData.cast()));
     }
     Some(result)
-}
-
-#[cfg(not(windows))]
-fn protect(_bytes: &[u8]) -> Option<Vec<u8>> {
-    None
-}
-
-#[cfg(not(windows))]
-fn unprotect(_bytes: &[u8]) -> Option<Vec<u8>> {
-    None
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -683,10 +686,19 @@ mod tests {
         let debug = format!("{secret:?}");
         assert!(!debug.contains("hunter2"));
         let json = serde_json::to_string(&secret).unwrap();
-        assert!(json.starts_with("\"dpapi:"));
+        assert!(json.starts_with(&format!("\"{PREFIX}")));
+        assert!(!json.contains("hunter2"));
         let back: Secret = serde_json::from_str(&json).unwrap();
         assert_eq!(back.expose(), "hunter2");
         assert!(back.is_valid());
+    }
+
+    #[test]
+    fn unavailable_credentials_survive_unrelated_saves() {
+        let stored = format!("\"{PREFIX}invalid!\"");
+        let secret: Secret = serde_json::from_str(&stored).unwrap();
+        assert!(!secret.is_valid());
+        assert_eq!(serde_json::to_string(&secret).unwrap(), stored);
     }
 
     #[test]
@@ -696,7 +708,7 @@ mod tests {
             name: "Home".into(),
             kind: SourceKind::Jellyfin(JellyfinSource {
                 server_url: "http://media.local:8096".into(),
-                token: Secret { plain: String::new(), valid: false },
+                token: Secret::default(),
                 ..Default::default()
             }),
         };

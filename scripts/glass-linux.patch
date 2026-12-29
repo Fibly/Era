@@ -1,0 +1,23 @@
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -104,7 +104,7 @@
+     /// Called once with the window, after it is created and before it is
+     /// shown. It gives the platform handle for calls rust-glass does not make
+     /// itself, through `winit::raw_window_handle::HasWindowHandle`.
+-    fn window_created(&mut self, _window: &winit::window::Window) {}
++    fn window_created(&mut self, _window: &Arc<Window>) {}
+ }
+
+ /// An image for the window and the task bar, in RGBA order with 8 bits per
+@@ -295,6 +295,11 @@
+             .with_min_inner_size(LogicalSize::new(o.min_size.0, o.min_size.1))
+             // Shown after the first frame, so there is no flash.
+             .with_visible(false);
++        // Match the desktop entry on both supported Linux backends.
++        let attrs = winit::platform::wayland::WindowAttributesExtWayland::with_name(
++            attrs, "studio.moonshift.Era", "moonshift-era");
++        let attrs = winit::platform::x11::WindowAttributesExtX11::with_name(
++            attrs, "studio.moonshift.Era", "moonshift-era");
+         let attrs = match &o.icon {
+             Some(i) => match winit::window::Icon::from_rgba(i.rgba.clone(), i.width, i.height) {
+                 Ok(icon) => attrs.with_window_icon(Some(icon)),

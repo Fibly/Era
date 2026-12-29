@@ -1441,7 +1441,11 @@ fn next_season_name(series: &[Series], target: &SeriesTarget) -> String {
 }
 
 fn paths_equal(a: &str, b: &str) -> bool {
-    Path::new(a).to_string_lossy().to_lowercase() == Path::new(b).to_string_lossy().to_lowercase()
+    if cfg!(windows) {
+        a.to_lowercase() == b.to_lowercase()
+    } else {
+        Path::new(a) == Path::new(b)
+    }
 }
 
 fn file_stem(path: &str) -> String {
@@ -1715,12 +1719,18 @@ mod tests {
     }
 
     #[test]
+    fn file_identity_respects_platform_case_rules() {
+        assert_eq!(paths_equal("Film.mkv", "film.mkv"), cfg!(windows));
+        assert!(paths_equal("Shows/Film.mkv", "Shows/Film.mkv"));
+    }
+
+    #[test]
     fn the_series_name_infers_from_the_parent_folder() {
-        assert_eq!(infer_series_name(r"C:\TV\Frieren\Season 1"), "Frieren");
+        assert_eq!(infer_series_name("C:/TV/Frieren/Season 1"), "Frieren");
         // A generic bucket parent falls back to the folder's own name.
-        assert_eq!(infer_series_name(r"C:\Media\Shows & movies\Film 2023"), "Film 2023");
-        assert_eq!(infer_series_name(r"C:\Media\TV\Show"), "Show");
-        assert_eq!(infer_series_name(r"C:\Media\Movies\Heat"), "Heat");
+        assert_eq!(infer_series_name("C:/Media/Shows & movies/Film 2023"), "Film 2023");
+        assert_eq!(infer_series_name("C:/Media/TV/Show"), "Show");
+        assert_eq!(infer_series_name("C:/Media/Movies/Heat"), "Heat");
     }
 
     #[test]

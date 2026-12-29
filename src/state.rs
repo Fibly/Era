@@ -5,10 +5,13 @@
 //! with a [`Waker`].
 
 use crate::settings::SettingsStore;
+#[cfg(windows)]
 use crate::updates::{InstallState, UpdateStatus};
 use media_playback_engine::engine::EngineRuntime;
 use rust_glass::Waker;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+#[cfg(windows)]
+use std::sync::atomic::AtomicI64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub type MediaKind = crate::formats::MediaKind;
@@ -241,24 +244,29 @@ pub struct Shared {
     /// True while the library page covers the player.
     pub library_open: AtomicBool,
     pub preview: PreviewChannel,
+    #[cfg(windows)]
     pub update: Mutex<Option<UpdateStatus>>,
     /// Progress of an in-flight in-app update install.
+    #[cfg(windows)]
     pub update_state: Mutex<InstallState>,
     pub dynamic_fullscreen: AtomicBool,
     /// The mode chosen on entering fullscreen decides how to leave.
     pub entered_dynamic: AtomicBool,
     /// Bumped on every settings change so the UI re-reads them.
     pub settings_version: AtomicU64,
+    #[cfg(windows)]
     pub hwnd: AtomicI64,
     /// A second launch asked this instance to come to the front.
     pub show_request: AtomicBool,
     /// True while the window is in OS fullscreen.
+    #[cfg(windows)]
     pub fullscreen_active: AtomicBool,
     /// Physical pixels per point, stored as bits, kept current by the UI.
     pub scale_bits: AtomicU64,
 }
 
 /// Reads the UI scale back out of its atomic bits store.
+#[cfg(windows)]
 pub fn scale_from_bits(bits: u64) -> f64 {
     f64::from_bits(bits).max(1.0)
 }
@@ -266,7 +274,11 @@ pub fn scale_from_bits(bits: u64) -> f64 {
 impl Shared {
     pub fn new(data_dir: Option<std::path::PathBuf>) -> Self {
         let wiring = crate::player::build_engine();
+        #[cfg(windows)]
         let settings = SettingsStore::load(data_dir.as_deref());
+        #[cfg(target_os = "linux")]
+        let settings = SettingsStore::load(data_dir.as_ref()
+            .and_then(|_| crate::xdg("XDG_CONFIG_HOME", ".config")).as_deref());
         // The runtime flags start from the persisted settings, so features
         // like dynamic fullscreen work from the first launch.
         let loaded = settings.get();
@@ -274,7 +286,11 @@ impl Shared {
         let jellyfin = crate::jellyfin::JellyfinStore::new(data_dir.clone(), sources.clone());
         let source_cache = data_dir.as_ref().and_then(|dir| {
             let config = media_playback_engine::cache::SourceCacheConfig {
+                #[cfg(windows)]
                 directory: dir.join("cache").join("source"),
+                #[cfg(target_os = "linux")]
+                directory: crate::xdg("XDG_CACHE_HOME", ".cache")
+                    .unwrap_or_else(|| dir.join("cache")).join("source"),
                 ..Default::default()
             };
             media_playback_engine::cache::SourceCache::new(config).ok()
@@ -315,13 +331,17 @@ impl Shared {
             source_cache,
             library_open: AtomicBool::new(false),
             preview: PreviewChannel::default(),
+            #[cfg(windows)]
             update: Mutex::new(None),
+            #[cfg(windows)]
             update_state: Mutex::new(InstallState::Idle),
             dynamic_fullscreen: AtomicBool::new(loaded.dynamic_fullscreen),
             entered_dynamic: AtomicBool::new(false),
             settings_version: AtomicU64::new(0),
+            #[cfg(windows)]
             hwnd: AtomicI64::new(0),
             show_request: AtomicBool::new(false),
+            #[cfg(windows)]
             fullscreen_active: AtomicBool::new(false),
             scale_bits: AtomicU64::new(f64::to_bits(1.0)),
         }
@@ -389,6 +409,7 @@ impl Shared {
         self.source.lock().map(|source| source.clone()).unwrap_or_default()
     }
 
+    #[cfg(windows)]
     pub fn hwnd(&self) -> isize {
         self.hwnd.load(Ordering::Relaxed) as isize
     }

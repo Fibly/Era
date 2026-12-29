@@ -871,7 +871,7 @@ mod tests {
     #[test]
     fn request_titles_use_filenames_for_local_files() {
         assert_eq!(
-            PlayRequest::local(r"C:\Movies\Frieren - 01.mkv").title(),
+            PlayRequest::local("C:/Movies/Frieren - 01.mkv").title(),
             "Frieren - 01.mkv"
         );
         assert_eq!(

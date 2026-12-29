@@ -1,0 +1,25 @@
+pkgname=moonshift-era-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Era media player with glass controls, Jellyfin and image sequences'
+arch=('x86_64')
+url='https://github.com/moonshift-studio/Era'
+# Upstream currently declares no license for Era itself.
+license=('LicenseRef-Unknown')
+depends=('alsa-lib' 'ffmpeg' 'fontconfig' 'glibc' 'libgcc' 'libsecret'
+         'libx11' 'libxcursor' 'libxi' 'libxkbcommon' 'libxrandr'
+         'shared-mime-info' 'vulkan-icd-loader' 'vulkan-driver' 'wayland'
+         'xdg-desktop-portal' 'xdg-utils')
+optdepends=('org.freedesktop.secrets: remember API keys, headers and Jellyfin logins'
+            'xdg-desktop-portal-impl: native file picker')
+options=('!strip' '!debug')
+source=(@SOURCE@)
+sha256sums=('@SHA256@')
+
+package() {
+    install -Dm755 usr/bin/moonshift-era "$pkgdir/usr/bin/moonshift-era"
+    local id=studio.moonshift.Era
+    install -Dm644 "usr/share/applications/$id.desktop" "$pkgdir/usr/share/applications/$id.desktop"
+    local icon="usr/share/icons/hicolor/256x256/apps/$id.png"
+    install -Dm644 "$icon" "$pkgdir/$icon"
+}

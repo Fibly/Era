@@ -1,6 +1,6 @@
 # Era
 
-A liquid-glass media player for Windows, built as a native Rust app on
+A liquid-glass media player for Windows and Arch Linux, built as a native Rust app on
 [rust-glass](https://github.com/MasterKPG/rust-glass) — no webview, no Tauri.
 
 Era plays video into a GPU texture that the glass UI bends and blurs around:
@@ -9,6 +9,14 @@ previews are all real glass elements rendering over the picture, in a single
 window. The experience is tuned around local media: folder playlists,
 remembered audio and subtitle choices, styled subtitles, frame-accurate
 seeking, and live-tunable glass appearance.
+
+## Arch Linux
+
+Install the x86_64 `.pkg.tar.zst` from GitHub Releases with `sudo pacman -U`,
+or use `yay -S moonshift-era-bin` once the AUR listing is live. Launch
+**Era** from your desktop or run `moonshift-era`. See the
+[Arch guide](packaging/arch/README.md) for dependencies, builds, Wayland
+behavior and automatic AUR updates.
 
 ## Features
 
@@ -19,8 +27,8 @@ seeking, and live-tunable glass appearance.
   thumbnails, volume and mute, track and settings menus, and fullscreen, all
   on one adaptive glass pill.
 - **Custom window chrome** — a draggable title bar with open, minimize,
-  maximize/restore, and close; aspect-ratio-locked resize drags; and
-  automatic window fitting when a video loads.
+  maximize/restore and close. Era fits the window when a video loads.
+  On Windows, resize drags also preserve the video’s aspect ratio.
 - **Folder playlists** — opening a video builds a playlist from its folder.
   Autoplay advances when another file is available. Play or Space replays
   a finished file. Loop repeats the current video, audio or sequence until
@@ -98,7 +106,7 @@ restore the files, choose another config or clear the selection.
 
 ## Keep on top
 
-Use the pin beside Minimize or the switch under **Settings → Appearance** to keep this window on top until you unpin or quit.
+On Windows and X11, use the pin beside Minimize or the switch under **Settings → Appearance** to keep this window on top until you unpin or quit.
 
 ## Appearance
 
@@ -127,7 +135,13 @@ each association in Windows. Era registers the current executable for
 those formats under your account. Install or move it to its permanent
 location first.
 
+On Linux, select **Set as default** to apply the selected MIME types.
+
 ## Building
+
+For Arch Linux use the [Linux build wrapper](packaging/arch/README.md#build-locally).
+
+### Windows
 
 You need Rust 1.90+ (the project pins a recent stable toolchain), a GPU with
 Vulkan or DirectX 12, FFmpeg development libraries for the `ffmpeg-next`
@@ -196,8 +210,10 @@ pushes both atomically, which triggers the GitHub release workflow:
 powershell -File scripts\release.ps1 patch
 ```
 
-The workflow builds FFmpeg through vcpkg, builds Era with cargo, and packages
-the deploy installer. To build the installer locally without releasing:
+The workflow builds FFmpeg through vcpkg, packages the Windows installer,
+and publishes the tested Arch package and checksum on the same release.
+[Configure AUR publishing](packaging/arch/README.md#enable-automatic-aur-updates)
+once to update the listing with each release. To build the installer locally without releasing:
 
 ```
 powershell -File packaging\build-installer.ps1 -Sign -Manifest
@@ -209,7 +225,8 @@ code-signing certificate and the updater minisign key under `packaging\keys`.
 
 ## Updates
 
-Era checks `latest.json` from the GitHub releases at startup and from
+Arch users update through their package manager. On Windows, Era checks
+`latest.json` from GitHub Releases at startup and from
 Settings → Updates. Installing happens in the app: Era downloads the signed
 setup exe, verifies its minisign signature against the embedded updater key,
 and hands control to the deploy installer, which swaps the files and relaunches.

@@ -8,6 +8,7 @@ use crate::state::{MediaKind, PlayerTime, Shared, ToastIcon};
 use crate::ui::{empty_state, library_page, pill, quick_menu, seek_preview, settings_window, skip_indicator, subtitles, title_bar, toasts, video_layer, visualizer};
 use rust_glass::input::Key;
 use rust_glass::prelude::*;
+#[cfg(windows)]
 use rust_glass::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
@@ -221,6 +222,12 @@ impl App for EraApp {
         ctx.clear_color = Color::BLACK;
     }
 
+    #[cfg(target_os = "linux")]
+    fn window_created(&mut self, window: &Arc<rust_glass::winit::window::Window>) {
+        crate::window_frame::attach(window);
+    }
+
+    #[cfg(windows)]
     fn window_created(&mut self, window: &rust_glass::winit::window::Window) {
         window.set_decorations(false);
         if let Ok(handle) = window.window_handle() {
@@ -276,7 +283,17 @@ impl App for EraApp {
         if self.shared.show_request.swap(false, Ordering::Acquire) {
             player::focus_window(&self.shared);
         }
+        #[cfg(windows)]
         player::sync_window_chrome(&self.shared);
+
+        #[cfg(target_os = "linux")]
+        {
+            crate::window_frame::resize_edges(ctx);
+            if crate::sources::take_keyring_warning() {
+                self.shared.toast(ToastIcon::Warning, "Desktop keyring unavailable",
+                    Some("New credentials will only last for this session.".into()));
+            }
+        }
 
         // Theme follows the glass settings every frame.
         self.sync_settings();

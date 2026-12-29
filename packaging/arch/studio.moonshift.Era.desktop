@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Era
+GenericName=Media Player
+Comment=Play videos, audio and image sequences
+Exec=moonshift-era %f
+Icon=studio.moonshift.Era
+StartupWMClass=studio.moonshift.Era
+Terminal=false
+Categories=AudioVideo;Player;
+MimeType=video/mp4;video/matroska;video/x-matroska;video/webm;video/vnd.avi;video/x-msvideo;video/quicktime;video/mpeg;video/mp2t;video/ogg;video/x-ms-wmv;video/x-flv;audio/mpeg;audio/mp4;audio/flac;audio/ogg;audio/x-opus+ogg;audio/x-vorbis+ogg;audio/aac;audio/vnd.wave;audio/x-wav;audio/webm;audio/x-matroska;image/png;image/jpeg;image/webp;image/tiff;image/bmp;image/gif;image/avif;image/x-exr;image/x-tga;

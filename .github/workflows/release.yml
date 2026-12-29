@@ -1,12 +1,13 @@
 name: Release
 
 on:
+  pull_request:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -15,6 +16,12 @@ env:
   VCPKG_CACHE_KEY: vcpkg-ffmpeg-x64-windows-v5-network-ba33ef1
 
 jobs:
+  arch:
+    if: github.ref_type == 'tag'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/arch.yml
+
   # Builds FFmpeg once and saves the vcpkg tree; the release job restores it.
   ffmpeg-cache:
     runs-on: windows-latest
@@ -58,8 +65,41 @@ jobs:
           path: ${{ runner.temp }}\vcpkg
           key: ${{ env.VCPKG_CACHE_KEY }}
 
-  release:
+  windows-check:
+    if: github.event_name == 'pull_request'
     needs: ffmpeg-cache
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: Era
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: moonshift-studio/Photon
+          path: Video Rendering Pipeline
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}\vcpkg
+          key: ${{ env.VCPKG_CACHE_KEY }}
+          fail-on-cache-miss: true
+      - name: Check the Windows player and tests without signing
+        working-directory: Era
+        shell: pwsh
+        run: |
+          choco install llvm pkgconfiglite -y --no-progress
+          $env:VCPKG_ROOT = "$env:RUNNER_TEMP\vcpkg"
+          $env:PKG_CONFIG_PATH = "$env:VCPKG_ROOT\installed\x64-windows\lib\pkgconfig;$env:VCPKG_ROOT\installed\x64-windows\share\pkgconfig"
+          $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
+          cargo check --locked --tests
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [ffmpeg-cache, arch]
+    permissions:
+      contents: write
     runs-on: windows-latest
     env:
       DEPLOY_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
@@ -157,6 +197,12 @@ jobs:
           powershell -ExecutionPolicy Bypass -File packaging\build-installer.ps1 -Sign -Manifest -Repo "${{ github.repository }}"
           if ($LASTEXITCODE -ne 0) { throw "Installer build failed." }
 
+      - name: Download tested Arch package
+        uses: actions/download-artifact@v4
+        with:
+          name: arch-x86_64
+          path: arch
+
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
@@ -165,3 +211,39 @@ jobs:
             Era/packaging/dist/latest.json
             Era/packaging/dist/Era_*_x64-setup.exe
             Era/packaging/dist/Era_*_x64-setup.exe.sig
+            arch/*.pkg.tar.zst
+            arch/*.pkg.tar.zst.sha256
+
+  aur:
+    needs: release
+    if: github.repository == 'moonshift-studio/Era' && vars.AUR_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    container: archlinux:base
+    permissions:
+      contents: read
+    concurrency: moonshift-era-bin-aur
+    steps:
+      - run: pacman -Syu --noconfirm --needed git openssh
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: arch-x86_64
+          path: arch
+      - name: Verify published download and update the AUR
+        shell: bash
+        env:
+          AUR_USERNAME: ${{ vars.AUR_USERNAME }}
+          AUR_EMAIL: ${{ vars.AUR_EMAIL }}
+          AUR_PRIVATE_KEY: ${{ secrets.AUR_PRIVATE_KEY }}
+          AUR_KNOWN_HOSTS: ${{ vars.AUR_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          keys=$(mktemp -d)
+          trap 'rm -rf "$keys"' EXIT
+          printf '%s\n' "$AUR_PRIVATE_KEY" > "$keys/id"
+          unset AUR_PRIVATE_KEY
+          printf '%s\n' "$AUR_KNOWN_HOSTS" > "$keys/hosts"
+          export GIT_SSH_COMMAND="ssh -i $keys/id -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$keys/hosts"
+          packaging/arch/publish-aur arch

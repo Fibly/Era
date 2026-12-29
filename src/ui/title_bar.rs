@@ -91,7 +91,9 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, title: &str) 
         vec2(CAPTION_WIDTH, HEIGHT),
     );
     let pin = Rect::from_min_size(min_button.min - vec2(CAPTION_WIDTH, 0.0), min_button.size());
-    pin_button(&mut ui, &shared, pin, glyph, hover_fill);
+    if player::supports_pin() {
+        pin_button(&mut ui, &shared, pin, glyph, hover_fill);
+    }
     window_button(&mut ui, &shared, min_button, "min", "Minimize", glyph, hover_fill, pressed_fill, {
         move |p, center, color| {
             p.line(center + vec2(-GLYPH * 0.5, 0.0), center + vec2(GLYPH * 0.5, 0.0), 1.0, color);

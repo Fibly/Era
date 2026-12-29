@@ -323,7 +323,10 @@ fn token_overlap(a: &str, b: &str) -> f64 {
 fn folder_key(source: &str) -> String {
     Path::new(source)
         .parent()
-        .map(|folder| folder.to_string_lossy().to_lowercase())
+        .map(|folder| {
+            let path = folder.to_string_lossy();
+            if cfg!(windows) { path.to_lowercase() } else { path.into_owned() }
+        })
         .unwrap_or_default()
 }
 
@@ -402,9 +405,9 @@ mod tests {
 
     #[test]
     fn episodes_of_one_series_share_a_key() {
-        let a = name_key("C:\\Anime\\[Group] Frieren - 03 [1080p][x265].mkv");
-        let b = name_key("C:\\Anime\\[Group] Frieren - 12 [1080p][x265].mkv");
-        let c = name_key("C:\\Shows\\Show.Name.S02E05.720p.WEB-DL.mp4");
+        let a = name_key("C:/Anime/[Group] Frieren - 03 [1080p][x265].mkv");
+        let b = name_key("C:/Anime/[Group] Frieren - 12 [1080p][x265].mkv");
+        let c = name_key("C:/Shows/Show.Name.S02E05.720p.WEB-DL.mp4");
         assert_eq!(a, b);
         assert_eq!(a, "frieren");
         assert_eq!(c, "show name");

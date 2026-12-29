@@ -9,7 +9,15 @@ use crate::sequence::Command;
 use crate::formats::{self, MediaKind};
 use crate::library::{Profile, TrackSig};
 use crate::state::{Cue, CueBitmap, PlayerTime, Shared, ToastIcon};
-use crate::{updates, video};
+use crate::video;
+#[cfg(windows)]
+use crate::updates;
+#[cfg(target_os = "linux")]
+pub use crate::window_frame::{
+    drag_window, focus_window, is_window_active, is_zoomed, maximize_window, minimize_window,
+    pinned, set_pinned, supports_pin,
+};
+
 use media_playback_engine::{
     audio::CpalAudioOutputConfig,
     core::{MediaTime, StreamKind},
@@ -20,8 +28,11 @@ use media_playback_engine::{
 };
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::Mutex;
 use std::time::Duration;
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::{HWND, RECT},
     UI::WindowsAndMessaging::{
@@ -30,6 +41,11 @@ use windows::Win32::{
         WS_VISIBLE,
     },
 };
+
+#[cfg(windows)]
+pub fn supports_pin() -> bool {
+    true
+}
 
 /// The engine plus the frame slot the conversion thread reads.
 pub struct EngineWiring {
@@ -76,7 +92,9 @@ pub fn build_engine() -> EngineWiring {
 /// Overlap the engine's orderly shutdown with the window and GPU teardown.
 /// Both the caption button and Alt+F4 can initiate this, but only once.
 pub fn begin_shutdown(shared: &Arc<Shared>) {
+    #[cfg(windows)]
     let hwnd = shared.hwnd();
+    #[cfg(windows)]
     if hwnd != 0 {
         use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
         unsafe {
@@ -124,6 +142,7 @@ pub fn spawn_background_pumps(shared: Arc<Shared>) {
     spawn_preview_worker(shared.clone());
     crate::media_library::spawn_metadata_worker(shared.clone());
     crate::metadata::spawn_online_metadata_worker(shared.clone());
+    #[cfg(windows)]
     updates::spawn_startup_check(shared);
 }
 
@@ -566,6 +585,7 @@ pub fn set_dynamic_fullscreen(shared: &Shared, enabled: bool) {
 // ----- fullscreen -----
 
 /// Saved window placement to restore after OS fullscreen.
+#[cfg(windows)]
 static SAVED_PLACEMENT: Mutex<Option<RECT>> = Mutex::new(None);
 
 pub fn toggle_fullscreen(shared: &Shared) -> Result<(), String> {
@@ -580,9 +600,19 @@ pub fn toggle_fullscreen(shared: &Shared) -> Result<(), String> {
         shared.wake();
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    crate::window_frame::set_fullscreen(entering);
+    #[cfg(windows)]
+    set_windows_fullscreen(shared, entering);
+    shared.wake();
+    Ok(())
+}
+
+#[cfg(windows)]
+fn set_windows_fullscreen(shared: &Shared, entering: bool) {
     let hwnd = shared.hwnd();
     if hwnd == 0 {
-        return Ok(());
+        return;
     }
     let hwnd = HWND(hwnd as *mut _);
     unsafe {
@@ -639,8 +669,6 @@ pub fn toggle_fullscreen(shared: &Shared) -> Result<(), String> {
             shared.fullscreen_active.store(false, Ordering::Release);
         }
     }
-    shared.wake();
-    Ok(())
 }
 
 pub fn exit_fullscreen(shared: &Shared) {
@@ -653,10 +681,12 @@ pub fn exit_fullscreen(shared: &Shared) {
 
 /// The corner preference last applied, as a `DWM_WINDOW_CORNER_PREFERENCE`
 /// raw value, or -1 before the first frame.
+#[cfg(windows)]
 static CORNER_PREF: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
 /// Applies the Windows 11 window look: rounded corners, and a dark system
 /// menu when the app is dark. Called once, when the window is created.
+#[cfg(windows)]
 pub fn apply_win11_chrome(shared: &Shared) {
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -692,8 +722,10 @@ pub fn apply_win11_chrome(shared: &Shared) {
 /// Last time the corner preference was written, as unix millis; the
 /// preference is re-applied periodically in case DWM drops it (the rounding
 /// has been observed to lapse until the window moves).
+#[cfg(windows)]
 static LAST_CORNER_APPLY: Mutex<u128> = Mutex::new(0);
 
+#[cfg(windows)]
 pub fn sync_window_chrome(shared: &Shared) {
     use windows::Win32::Graphics::Dwm::{
         DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
@@ -735,6 +767,7 @@ pub fn sync_window_chrome(shared: &Shared) {
 
 /// True while the player window is the foreground window, for the active and
 /// inactive looks of the title bar.
+#[cfg(windows)]
 pub fn is_window_active(shared: &Shared) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     let hwnd = shared.hwnd();
@@ -742,12 +775,14 @@ pub fn is_window_active(shared: &Shared) -> bool {
 }
 
 /// Read the actual window style so external changes are reflected in the pin.
+#[cfg(windows)]
 pub fn pinned(shared: &Shared) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, WS_EX_TOPMOST};
     let hwnd = shared.hwnd();
     hwnd != 0 && unsafe { GetWindowLongPtrW(HWND(hwnd as *mut _), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
 }
 
+#[cfg(windows)]
 pub fn set_pinned(shared: &Shared, on: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{
         HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -761,6 +796,7 @@ pub fn set_pinned(shared: &Shared, on: bool) {
     shared.wake();
 }
 
+#[cfg(windows)]
 pub fn minimize_window(shared: &Shared) {
     let hwnd = shared.hwnd();
     if hwnd != 0 {
@@ -770,6 +806,7 @@ pub fn minimize_window(shared: &Shared) {
     }
 }
 
+#[cfg(windows)]
 pub fn maximize_window(shared: &Shared) {
     let hwnd = shared.hwnd();
     if hwnd == 0 {
@@ -782,6 +819,7 @@ pub fn maximize_window(shared: &Shared) {
     }
 }
 
+#[cfg(windows)]
 pub fn is_zoomed(shared: &Shared) -> bool {
     let hwnd = shared.hwnd();
     hwnd != 0
@@ -790,6 +828,7 @@ pub fn is_zoomed(shared: &Shared) -> bool {
 }
 
 /// Brings the player window to the front when a second launch asks for it.
+#[cfg(windows)]
 pub fn focus_window(shared: &Shared) {
     use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_SHOW};
     let hwnd = shared.hwnd();
@@ -804,6 +843,7 @@ pub fn focus_window(shared: &Shared) {
 }
 
 /// Hands the drag to the OS title-bar move loop.
+#[cfg(windows)]
 pub fn drag_window(shared: &Shared) {
     use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     use windows::Win32::UI::WindowsAndMessaging::{

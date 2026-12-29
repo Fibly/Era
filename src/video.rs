@@ -6,8 +6,11 @@
 //! bend and blur the actual picture behind them.
 
 use crate::state::{Shared, VideoFrame};
+#[cfg(target_os = "linux")]
+pub use crate::window_frame::window_frame_fit;
 use media_playback_engine::renderer::convert::{ChannelOrder, RgbaConfig, RgbaConverter};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::{HWND, RECT},
     UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsZoomed, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER},
@@ -133,6 +136,7 @@ fn run(shared: &Shared) {
 
 /// Resizes the window so its video area matches the video's aspect ratio and
 /// locks later drags to it.
+#[cfg(windows)]
 pub fn window_frame_fit(shared: &Shared, width: f64, height: f64) {
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
         return;

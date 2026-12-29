@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Run only for published tags, with SSH configured by the release job.
+set -euo pipefail
+tag=${GITHUB_REF_NAME:?}
+[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+version=${tag#v}
+asset="moonshift-era-bin-$version-1-x86_64.pkg.tar.zst"
+dir=$(realpath "${1:?expected Arch artifact directory}")
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+curl --fail --location --silent --show-error --retry 3 -o "$asset" \
+    "https://github.com/moonshift-studio/Era/releases/download/$tag/$asset"
+sha256sum -c "$dir/$asset.sha256"
+checksum=$(sha256sum "$asset" | cut -d' ' -f1)
+grep -Fxq "sha256sums=('$checksum')" "$dir/aur/PKGBUILD"
+grep -Fxq "pkgver=$version" "$dir/aur/PKGBUILD"
+grep -Fxq $'\t'"sha256sums = $checksum" "$dir/aur/.SRCINFO"
+grep -Fxq $'\t'"pkgver = $version" "$dir/aur/.SRCINFO"
+
+git clone --quiet ssh://aur@aur.archlinux.org/moonshift-era-bin.git aur
+cd aur
+if [[ -f .SRCINFO ]]; then
+    previous=$(awk '$1=="pkgver" {print $3}' .SRCINFO)
+    [[ -n $previous ]]
+    if (( $(vercmp "$version" "$previous") <= 0 )); then
+        echo "AUR already has $previous. Skipping $tag."
+        exit 0
+    fi
+fi
+cp "$dir/aur/"{PKGBUILD,.SRCINFO} .
+git add -- PKGBUILD .SRCINFO
+git -c user.name="${AUR_USERNAME:?}" -c user.email="${AUR_EMAIL:?}" commit -m "Update Era to $version"
+git push origin HEAD:master

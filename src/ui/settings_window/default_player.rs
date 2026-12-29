@@ -86,7 +86,10 @@ impl DefaultPlayer {
     pub(super) fn draw(&mut self, ui: &mut Ui) {
         self.refresh(ui.ctx);
         ui.spacing = 9.0;
+        #[cfg(windows)]
         ui.label("Pick file types, then choose Era for each one in Windows.");
+        #[cfg(target_os = "linux")]
+        ui.label("Set Era as default for selected formats. Related extensions share a MIME type.");
         let width = ui.available_width();
         ui.add(
             TextEdit::new(&mut self.query)
@@ -183,8 +186,15 @@ impl DefaultPlayer {
             ui.spacing = 0.0;
             ui.horizontal_right(|ui| {
                 ui.add_enabled(count > 0, |ui| {
-                    if ui.prominent_button("Open Windows Settings").clicked() {
+                    let label = if cfg!(windows) { "Open Windows Settings" } else { "Set as default" };
+                    if ui.prominent_button(label).clicked() {
                         self.message = Some(match defaults::open_settings(&self.selected) {
+                            #[cfg(target_os = "linux")]
+                            Ok(()) => {
+                                self.focused = false;
+                                "Checking new defaults…"
+                            }
+                            #[cfg(windows)]
                             Ok(()) => "In Default apps, find Era and confirm each file type.",
                             Err(error) => error,
                         });
@@ -195,7 +205,7 @@ impl DefaultPlayer {
         if let Some(message) = self.message {
             ui.caption(message);
         } else if self.checking.is_some() {
-            ui.caption("Checking Windows defaults…");
+            ui.caption("Checking defaults…");
         } else {
             ui.caption(&format!(
                 "Era is the default for {} file types.",

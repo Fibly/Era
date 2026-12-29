@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Run with an isolated session bus and home. ALSA discards the synthetic audio.
+set -euo pipefail
+if [[ ${1:-} != --in-session ]]; then
+    root=$(mktemp -d)
+    trap 'rm -rf "$root"' EXIT
+    unset WAYLAND_DISPLAY XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME
+    export HOME="$root" XDG_RUNTIME_DIR="$root" XDG_SESSION_TYPE=x11
+    echo 'pcm.!default { type null }' > "$HOME/.asoundrc"
+    ffmpeg -nostdin -loglevel error -f lavfi -i testsrc2=size=320x180:rate=24 \
+        -f lavfi -i sine=frequency=440 -t 6 -c:v mpeg4 -c:a aac "$HOME/Test Video.mp4"
+    timeout 75 xvfb-run -a -s '-screen 0 1280x900x24' dbus-run-session -- "$0" --in-session
+    exit
+fi
+cd "$HOME"
+moonshift-era 'Test Video.mp4' &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true' EXIT
+window=$(timeout 45 xdotool search --sync --onlyvisible --pid "$pid" --name Era | head -1)
+timeout 10 moonshift-era 'Test Video.mp4'
+xdotool windowfocus "$window"
+xdotool key space
+sleep 1
+width=$(xdotool getwindowgeometry --shell "$window" | sed -n 's/^WIDTH=//p')
+xdotool mousemove --window "$window" "$((width-20))" 15 click 1
+wait "$pid"
+trap - EXIT
+test ! -e "$XDG_RUNTIME_DIR/moonshift-era/open.sock"

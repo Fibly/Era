@@ -586,13 +586,15 @@ fn appearance_pane(ui: &mut Ui, shared: &Arc<Shared>, icon: &mut AppIcon) {
         ui.caption("Tracks without embedded artwork show bars only.");
     });
     group(ui, "Window", |ui| {
-        let mut pinned = player::pinned(shared);
-        SettingsRow::new("Keep on top").show(ui, |ui| {
-            if compact::switch(ui, &mut pinned).changed() {
-                player::set_pinned(shared, pinned);
-            }
-        });
-        ui.separator();
+        if player::supports_pin() {
+            let mut pinned = player::pinned(shared);
+            SettingsRow::new("Keep on top").show(ui, |ui| {
+                if compact::switch(ui, &mut pinned).changed() {
+                    player::set_pinned(shared, pinned);
+                }
+            });
+            ui.separator();
+        }
         let mut dark = shared.settings.get().glass.dark;
         SettingsRow::new("Dark appearance").show(ui, |ui| {
             if compact::switch(ui, &mut dark).changed() {
@@ -637,6 +639,19 @@ fn appearance_pane(ui: &mut Ui, shared: &Arc<Shared>, icon: &mut AppIcon) {
     });
 }
 
+#[cfg(target_os = "linux")]
+fn updates_pane(ui: &mut Ui, _shared: &Arc<Shared>) {
+    group(ui, "Updates", |ui| {
+        ui.secondary(&format!("Current version: {}", env!("CARGO_PKG_VERSION")));
+        ui.label("Update moonshift-era-bin with your AUR helper or install the latest Arch package with pacman -U.");
+        if ui.button("Open releases").clicked() {
+            let _ = std::process::Command::new("xdg-open")
+                .arg("https://github.com/moonshift-studio/Era/releases/latest").spawn();
+        }
+    });
+}
+
+#[cfg(windows)]
 fn updates_pane(ui: &mut Ui, shared: &Arc<Shared>) {
     group(ui, "Updates", |ui| {
         ui.secondary(&format!("Current version: {}", crate::updates::CURRENT_VERSION));
