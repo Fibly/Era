@@ -123,6 +123,7 @@ pub fn spawn_background_pumps(shared: Arc<Shared>) {
     spawn_subtitle_pump(shared.clone());
     spawn_preview_worker(shared.clone());
     crate::media_library::spawn_metadata_worker(shared.clone());
+    crate::metadata::spawn_online_metadata_worker(shared.clone());
     updates::spawn_startup_check(shared);
 }
 

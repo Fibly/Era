@@ -36,6 +36,7 @@ pub struct EraApp {
     sequence_panel: settings_window::SequencePanel,
     preferences: settings_window::Preferences,
     defaults: settings_window::DefaultPlayer,
+    metadata_panel: settings_window::MetadataPanel,
     last_move: f64,
     controls_visible: bool,
     settings_seen: u64,
@@ -77,6 +78,7 @@ impl EraApp {
             settings_pane: 0,
             sequence_panel: Default::default(),
             defaults: settings_window::DefaultPlayer::default(),
+            metadata_panel: settings_window::MetadataPanel::default(),
             last_move: 0.0,
             controls_visible: true,
             settings_seen: 0,
@@ -479,7 +481,8 @@ impl App for EraApp {
 
         if self.settings_open {
             settings_window::draw(ctx, screen, &self.shared, &mut self.settings_open,
-                &mut self.settings_pane, &mut self.sequence_panel, &mut self.preferences, &mut self.defaults);
+                &mut self.settings_pane, &mut self.sequence_panel, &mut self.preferences, &mut self.defaults,
+                &mut self.metadata_panel);
         }
 
         // Escape closes the settings overlay, then leaves dynamic fullscreen.
@@ -645,6 +648,17 @@ impl EraApp {
                 library_page::Action::RemoveEntry { series, entry } => {
                     self.shared.library.remove_entry(&series, &entry);
                     self.shared.notify("Folder removed", None);
+                }
+                library_page::Action::RefreshEntry { series, entry } => {
+                    match self.shared.library.refresh_entry(&series, &entry) {
+                        Ok(true) => self.shared.notify("Folder refreshed", None),
+                        Ok(false) => self.shared.notify("Folder already up to date", None),
+                        Err(error) => self.shared.toast(
+                            ToastIcon::Warning,
+                            "Could not refresh folder",
+                            Some(error),
+                        ),
+                    }
                 }
                 library_page::Action::ReorderEntries { series, order } => {
                     self.shared.library.reorder_entries(&series, &order);

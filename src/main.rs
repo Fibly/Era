@@ -9,6 +9,7 @@ mod instance;
 mod jellyfin;
 mod library;
 mod media_library;
+mod metadata;
 mod ui;
 mod playback;
 mod player;

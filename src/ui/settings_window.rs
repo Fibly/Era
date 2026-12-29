@@ -20,6 +20,105 @@ pub struct SequencePanel {
     options: sequences::Sequences,
 }
 
+#[derive(Default)]
+pub struct MetadataPanel {
+    loaded: bool,
+    tmdb: String,
+    omdb: String,
+}
+
+impl MetadataPanel {
+    fn sync(&mut self, shared: &Shared) {
+        if self.loaded {
+            return;
+        }
+        let settings = shared.settings.get();
+        self.tmdb = settings.metadata.tmdb_api_key.expose().to_string();
+        self.omdb = settings.metadata.omdb_api_key.expose().to_string();
+        self.loaded = true;
+    }
+
+    fn draw(&mut self, ui: &mut Ui, shared: &Arc<Shared>) {
+        self.sync(shared);
+        group(ui, "Online metadata", |ui| {
+            let mut enabled = shared.settings.get().metadata.enabled;
+            SettingsRow::new("Fetch posters, ratings, cast and episode details").show(ui, |ui| {
+                if compact::switch(ui, &mut enabled).changed() {
+                    shared.settings.update(|settings| settings.metadata.enabled = enabled);
+                    shared.bump_settings();
+                }
+            });
+            ui.secondary(
+                "Era looks up local library titles in TMDB and OMDb. Local file probing and thumbnails keep working when this is off.",
+            );
+        });
+        let custom_tmdb = shared.settings.get().metadata.tmdb_api_key.is_valid();
+        group(ui, "TMDB", |ui| {
+            ui.secondary("The Movie Database supplies posters, backdrops, cast photos, overviews and episode details.");
+            let width = ui.available_width();
+            let hint = if custom_tmdb {
+                "API key (v3) or read access token (v4)"
+            } else {
+                "Built-in TMDB access active; paste a key to override"
+            };
+            let response = ui.add(
+                TextEdit::new(&mut self.tmdb)
+                    .hint(hint)
+                    .password()
+                    .width(width),
+            );
+            if response.changed() {
+                let key = crate::sources::Secret::new(self.tmdb.trim());
+                shared.settings.update(|settings| settings.metadata.tmdb_api_key = key);
+                shared.bump_settings();
+            }
+            if custom_tmdb {
+                ui.caption("Using your TMDB key. It is stored encrypted on this device.");
+            } else {
+                ui.caption("Built-in TMDB key active. Your key overrides it and is stored encrypted.");
+            }
+        });
+        group(ui, "OMDb", |ui| {
+            ui.secondary("OMDb adds IMDb, Rotten Tomatoes and Metacritic ratings.");
+            let width = ui.available_width();
+            let response = ui.add(
+                TextEdit::new(&mut self.omdb)
+                    .hint("OMDb API key")
+                    .password()
+                    .width(width),
+            );
+            if response.changed() {
+                let key = crate::sources::Secret::new(self.omdb.trim());
+                shared.settings.update(|settings| settings.metadata.omdb_api_key = key);
+                shared.bump_settings();
+            }
+            ui.caption("OMDb API keys are stored encrypted on this device.");
+        });
+        group(ui, "Refresh", |ui| {
+            let settings = shared.settings.get();
+            let enabled = settings.metadata.enabled;
+            let has_tmdb = settings.metadata.tmdb_api_key.is_valid()
+                || crate::metadata::has_builtin_tmdb_key();
+            let has_omdb = settings.metadata.omdb_api_key.is_valid();
+            let has_key = has_tmdb || has_omdb;
+            if ui
+                .add_enabled(enabled && has_key, |ui| ui.add(Button::new("Fetch missing metadata")))
+                .clicked()
+            {
+                shared.library.retry_metadata(has_tmdb, has_omdb);
+                shared.notify("Fetching missing metadata", None);
+            }
+            if !enabled {
+                ui.caption("Enable online metadata first.");
+            } else if !has_key {
+                ui.caption("Add a TMDB or OMDb key first.");
+            }
+            ui.secondary("Retries titles and episodes that did not match, including after adding a key.");
+            ui.secondary(crate::metadata::TMDB_ATTRIBUTION);
+        });
+    }
+}
+
 impl SequencePanel {
     pub fn sync(&mut self, shared: &Shared) {
         self.options.sync(shared);
@@ -59,7 +158,8 @@ const SIDEBAR_WIDTH: f32 = 200.0;
 
 /// Draws the settings overlay when `open`; clicking outside closes it.
 pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, open: &mut bool, pane: &mut usize,
-    panel: &mut SequencePanel, preferences: &mut Preferences, defaults: &mut DefaultPlayer) {
+    panel: &mut SequencePanel, preferences: &mut Preferences, defaults: &mut DefaultPlayer,
+    metadata: &mut MetadataPanel) {
     // Scrim catches clicks outside the panel and closes the window.
     let scrim = ctx.layer(Id::new("settings-scrim"), Order::Window);
     ctx.painter(scrim, Rect::EVERYTHING)
@@ -119,6 +219,7 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, open: &mut bo
             (Icon::Layers, "Appearance"),
             (Icon::Photo, "Image Sequences"),
             (Icon::Play, "Default Player"),
+            (Icon::Info, "Metadata"),
             (Icon::Download, "Updates"),
         ];
         ui.in_rect("sidebar", sidebar, |ui| {
@@ -157,6 +258,7 @@ pub fn draw(ctx: &mut Context, screen: Rect, shared: &Arc<Shared>, open: &mut bo
                         appearance_pane(ui, &shared, &mut preferences.icon);
                     }),
                     4 => panel.options.draw(ui, &shared, Some(open)),
+                    6 => metadata.draw(ui, &shared),
                     _ => updates_pane(ui, &shared),
                 });
             });

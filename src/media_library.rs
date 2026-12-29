@@ -6,9 +6,10 @@
 //! sidecar files next to the user's videos. Thumbnails are extracted to a
 //! cache directory managed here as well.
 
+use crate::metadata::{EpisodeUpdate, MetadataTask, Person, Ratings, SeasonItem, TitleMetadata};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::Mutex,
@@ -55,6 +56,20 @@ pub struct MediaItem {
     /// True once metadata was probed at least once.
     #[serde(default)]
     pub probed: bool,
+    #[serde(default)]
+    pub overview: Option<String>,
+    #[serde(default)]
+    pub air_date: Option<String>,
+    #[serde(default)]
+    pub rating: Option<f64>,
+    #[serde(default)]
+    pub season_number: Option<i32>,
+    #[serde(default)]
+    pub episode_number: Option<i32>,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub thumb_online: bool,
 }
 
 /// A folder inside a series: one season of episodes, or a movie.
@@ -65,6 +80,8 @@ pub struct Entry {
     pub folder: String,
     pub name: String,
     pub items: Vec<MediaItem>,
+    #[serde(default)]
+    pub meta: TitleMetadata,
 }
 
 /// The parent of seasons and movies.
@@ -73,6 +90,8 @@ pub struct Series {
     pub id: String,
     pub name: String,
     pub entries: Vec<Entry>,
+    #[serde(default)]
+    pub meta: TitleMetadata,
 }
 
 /// Where a registered video was left off.
@@ -112,13 +131,23 @@ pub struct ItemCard {
     pub title: String,
     pub detail: String,
     pub thumb: Option<String>,
+    pub overview: Option<String>,
+    pub episode_number: Option<i32>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct EntryView {
     pub id: String,
+    pub kind: EntryKind,
     pub name: String,
     pub items: Vec<ItemCard>,
+    pub overview: Option<String>,
+    pub year: Option<i32>,
+    pub runtime: Option<f64>,
+    pub genres: Vec<String>,
+    pub ratings: Ratings,
+    pub tagline: Option<String>,
+    pub content_rating: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -139,6 +168,14 @@ pub struct SeriesView {
     /// Contributor names across the files, in order of first appearance.
     pub contributors: Vec<String>,
     pub entries: Vec<EntryView>,
+    pub overview: Option<String>,
+    pub tagline: Option<String>,
+    pub year: Option<i32>,
+    pub end_year: Option<i32>,
+    pub content_rating: Option<String>,
+    pub ratings: Ratings,
+    pub cast: Vec<Person>,
+    pub creators: Vec<Person>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -178,6 +215,7 @@ const CONTRIBUTOR_KEYS: &[&str] = &[
 pub struct LibraryStore {
     path: Option<PathBuf>,
     thumbs_dir: Option<PathBuf>,
+    art_dir: Option<PathBuf>,
     state: Mutex<Saved>,
     last_save: Mutex<u128>,
     pending_progress: AtomicBool,
@@ -188,6 +226,7 @@ impl LibraryStore {
     pub fn load(data_dir: Option<&Path>) -> Self {
         let path = data_dir.map(|dir| dir.join("library.json"));
         let thumbs_dir = data_dir.map(|dir| dir.join("library").join("thumbs"));
+        let art_dir = data_dir.map(|dir| dir.join("library").join("art"));
         let mut saved: Saved = path
             .as_ref()
             .and_then(|path| std::fs::read_to_string(path).ok())
@@ -211,6 +250,7 @@ impl LibraryStore {
         let store = Self {
             path,
             thumbs_dir,
+            art_dir,
             state: Mutex::new(saved),
             last_save: Mutex::new(0),
             pending_progress: AtomicBool::new(false),
@@ -246,6 +286,49 @@ impl LibraryStore {
         }
     }
 
+    /// Rescans one registered season folder, merging newly added files and
+    /// dropping files that vanished. The folder is read outside the library
+    /// lock so a slow network drive cannot stall the rest of the store, and
+    /// an unreadable folder leaves the entry untouched instead of emptying it.
+    /// Returns true when the entry changed.
+    pub fn refresh_entry(&self, series_id: &str, entry_id: &str) -> Result<bool, String> {
+        let folder = {
+            let state = self.state.lock().map_err(|_| "Library is unavailable")?;
+            let entry = state
+                .series
+                .iter()
+                .find(|series| series.id == series_id)
+                .and_then(|series| series.entries.iter().find(|entry| entry.id == entry_id))
+                .ok_or("That folder is no longer in the library")?;
+            if entry.kind != EntryKind::Season {
+                return Ok(false);
+            }
+            entry.folder.clone()
+        };
+        let files = scan_folder_checked(Path::new(&folder))
+            .map_err(|error| format!("Could not read {folder}: {error}"))?;
+        let changed = {
+            let mut state = self.state.lock().map_err(|_| "Library is unavailable")?;
+            let Some(entry) = state
+                .series
+                .iter_mut()
+                .find(|series| series.id == series_id)
+                .and_then(|series| series.entries.iter_mut().find(|entry| entry.id == entry_id))
+            else {
+                return Ok(false);
+            };
+            if entry.folder != folder {
+                return Ok(false);
+            }
+            merge_scan(entry, files)
+        };
+        if changed {
+            self.bump();
+            self.save();
+        }
+        Ok(changed)
+    }
+
     /// Bumped on every change the library page redraws for.
     pub fn version(&self) -> u64 {
         self.version.load(Ordering::Acquire)
@@ -253,6 +336,11 @@ impl LibraryStore {
 
     fn bump(&self) {
         self.version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Where downloaded online artwork is cached.
+    pub fn art_dir(&self) -> Option<PathBuf> {
+        self.art_dir.clone()
     }
 
     /// The whole tree as the page draws it, without progress (queried live).
@@ -269,16 +357,36 @@ impl LibraryStore {
                         .iter()
                         .flat_map(|entry| entry.items.iter())
                         .collect();
-                    let thumb = items.iter().find_map(|item| item.thumb.clone());
                     let seasons = series.entries.iter().filter(|e| e.kind == EntryKind::Season).count();
                     let movies = series.entries.iter().filter(|e| e.kind == EntryKind::Movie).count();
+                    let movie_only_meta = if seasons == 0 && movies == 1 && series.entries.len() == 1 {
+                        series.entries.first().map(|entry| &entry.meta)
+                    } else {
+                        None
+                    };
+                    let meta = movie_only_meta.unwrap_or(&series.meta);
+                    let name = meta
+                        .title
+                        .clone()
+                        .filter(|title| !title.trim().is_empty())
+                        .unwrap_or_else(|| series.name.clone());
+                    let thumb = meta
+                        .backdrop
+                        .clone()
+                        .or_else(|| meta.poster.clone())
+                        .or_else(|| items.iter().find_map(|item| item.thumb.clone()));
                     let episodes = series
                         .entries
                         .iter()
                         .filter(|e| e.kind == EntryKind::Season)
                         .map(|e| e.items.len())
                         .sum();
-                    let runtime = items.iter().map(|item| item.duration).sum();
+                    let local_runtime: f64 = items.iter().map(|item| item.duration).sum();
+                    let runtime = if local_runtime > 0.0 {
+                        local_runtime
+                    } else {
+                        meta.runtime.unwrap_or(0.0)
+                    };
                     let best_height = items.iter().map(|item| item.height).max().unwrap_or(0);
                     let resolution = match best_height {
                         height if height >= 2160 => "4K".to_string(),
@@ -288,12 +396,12 @@ impl LibraryStore {
                         height if height > 0 => format!("{height}p"),
                         _ => String::new(),
                     };
-                    let mut genres: Vec<String> = Vec::new();
+                    let mut local_genres: Vec<String> = Vec::new();
                     let mut contributors: Vec<String> = Vec::new();
                     for item in &items {
                         for genre in &item.genres {
-                            if genres.len() < 4 && !genres.contains(genre) {
-                                genres.push(genre.clone());
+                            if local_genres.len() < 4 && !local_genres.contains(genre) {
+                                local_genres.push(genre.clone());
                             }
                         }
                         for name in &item.contributors {
@@ -302,9 +410,14 @@ impl LibraryStore {
                             }
                         }
                     }
+                    let genres = if meta.genres.is_empty() {
+                        local_genres
+                    } else {
+                        meta.genres.iter().take(4).cloned().collect()
+                    };
                     SeriesView {
                         id: series.id.clone(),
-                        name: series.name.clone(),
+                        name,
                         thumb,
                         seasons,
                         movies,
@@ -316,22 +429,62 @@ impl LibraryStore {
                         entries: series
                             .entries
                             .iter()
-                            .map(|entry| EntryView {
-                                id: entry.id.clone(),
-                                name: entry.name.clone(),
-                                items: entry
-                                    .items
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(position, item)| ItemCard {
-                                        path: item.path.clone(),
-                                        title: item.name.clone(),
-                                        detail: card_detail(entry, item, position),
-                                        thumb: item.thumb.clone(),
-                                    })
-                                    .collect(),
+                            .map(|entry| {
+                                let entry_meta = &entry.meta;
+                                let entry_name = if entry.kind == EntryKind::Movie {
+                                    entry_meta
+                                        .title
+                                        .clone()
+                                        .filter(|title| !title.trim().is_empty())
+                                        .unwrap_or_else(|| entry.name.clone())
+                                } else {
+                                    entry.name.clone()
+                                };
+                                EntryView {
+                                    id: entry.id.clone(),
+                                    kind: entry.kind,
+                                    name: entry_name,
+                                    overview: entry_meta.overview.clone(),
+                                    year: entry_meta.year,
+                                    runtime: entry_meta.runtime,
+                                    genres: entry_meta.genres.clone(),
+                                    ratings: entry_meta.ratings.clone(),
+                                    tagline: entry_meta.tagline.clone(),
+                                    content_rating: entry_meta.content_rating.clone(),
+                                    items: entry
+                                        .items
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(position, item)| {
+                                            let thumb = match entry.kind {
+                                                EntryKind::Movie => entry_meta
+                                                    .backdrop
+                                                    .clone()
+                                                    .or_else(|| entry_meta.poster.clone())
+                                                    .or_else(|| item.thumb.clone()),
+                                                EntryKind::Season => item.thumb.clone(),
+                                            };
+                                            ItemCard {
+                                                path: item.path.clone(),
+                                                title: item.name.clone(),
+                                                detail: card_detail(entry, item, position),
+                                                thumb,
+                                                overview: item.overview.clone(),
+                                                episode_number: item.episode_number,
+                                            }
+                                        })
+                                        .collect(),
+                                }
                             })
                             .collect(),
+                        overview: meta.overview.clone(),
+                        tagline: meta.tagline.clone(),
+                        year: meta.year,
+                        end_year: meta.end_year,
+                        content_rating: meta.content_rating.clone(),
+                        ratings: meta.ratings.clone(),
+                        cast: meta.cast.clone(),
+                        creators: meta.creators.clone(),
                     }
                 })
                 .collect(),
@@ -367,7 +520,15 @@ impl LibraryStore {
                         thumb: None,
                         thumb_mtime: None,
                         probed: false,
+                        overview: None,
+                        air_date: None,
+                        rating: None,
+                        season_number: None,
+                        episode_number: None,
+                        online: false,
+                        thumb_online: false,
                     }],
+                    meta: TitleMetadata::default(),
                 }
             }
             _ => {
@@ -393,6 +554,7 @@ impl LibraryStore {
                     folder: path.to_string(),
                     name: entry_name,
                     items: scan_folder(&path_buf),
+                    meta: TitleMetadata::default(),
                 }
             }
         };
@@ -427,6 +589,7 @@ impl LibraryStore {
                     id: fresh_id(),
                     name: name.to_string(),
                     entries: vec![entry],
+                    meta: TitleMetadata::default(),
                 });
             }
         }
@@ -449,6 +612,12 @@ impl LibraryStore {
             match state.series.iter_mut().find(|series| series.id == id) {
                 Some(series) if series.name != name => {
                     series.name = name.to_string();
+                    series.meta.fetched = false;
+                    series.meta.matched = false;
+                    for entry in &mut series.entries {
+                        entry.meta.fetched = false;
+                        entry.meta.matched = false;
+                    }
                     true
                 }
                 _ => false,
@@ -652,6 +821,8 @@ impl LibraryStore {
                             title: item.name.clone(),
                             detail: series.name.clone(),
                             thumb: item.thumb.clone(),
+                            overview: item.overview.clone(),
+                            episode_number: item.episode_number,
                         },
                     ));
                 }
@@ -674,11 +845,15 @@ impl LibraryStore {
                         continue;
                     }
                     let mtime = file_mtime(&item.path);
-                    let thumb_current = match (&item.thumb, mtime) {
-                        (Some(thumb), Some(mtime)) => {
-                            Path::new(thumb).is_file() && item.thumb_mtime == Some(mtime)
+                    let thumb_current = if item.thumb_online {
+                        item.thumb.as_deref().is_some_and(|thumb| Path::new(thumb).is_file())
+                    } else {
+                        match (&item.thumb, mtime) {
+                            (Some(thumb), Some(mtime)) => {
+                                Path::new(thumb).is_file() && item.thumb_mtime == Some(mtime)
+                            }
+                            _ => false,
                         }
-                        _ => false,
                     };
                     if !item.probed || !thumb_current {
                         return Some(ProbeTask { path: item.path.clone(), mtime });
@@ -728,19 +903,273 @@ impl LibraryStore {
             if !genres.is_empty() {
                 item.genres = genres;
             }
-            if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
+            if let Some(title) = title.filter(|title| !title.trim().is_empty())
+                && !item.online
+            {
                 item.name = title.trim().to_string();
             }
             if !contributors.is_empty() {
                 item.contributors = contributors;
             }
-            if thumb.is_some() {
+            if thumb.is_some() && !item.thumb_online {
                 item.thumb = thumb;
                 item.thumb_mtime = mtime;
             }
         }
         self.bump();
         self.save();
+    }
+
+    pub fn metadata_tasks(&self) -> Vec<MetadataTask> {
+        let Ok(state) = self.state.lock() else {
+            return Vec::new();
+        };
+        let mut tasks = Vec::new();
+        for series in &state.series {
+            let has_seasons = series.entries.iter().any(|entry| entry.kind == EntryKind::Season);
+            if has_seasons && !series.meta.fetched {
+                let mut hints = Vec::new();
+                for entry in series.entries.iter().filter(|entry| entry.kind == EntryKind::Season) {
+                    for hint in path_hints(&entry.folder) {
+                        if !hints.contains(&hint) {
+                            hints.push(hint);
+                        }
+                    }
+                }
+                tasks.push(MetadataTask::Series {
+                    series_id: series.id.clone(),
+                    name: series.name.clone(),
+                    hints,
+                });
+            }
+            let mut season_ordinal = 0;
+            for entry in &series.entries {
+                match entry.kind {
+                    EntryKind::Movie if !entry.meta.fetched => {
+                        let path = entry
+                            .items
+                            .first()
+                            .map(|item| item.path.clone())
+                            .unwrap_or_else(|| entry.folder.clone());
+                        tasks.push(MetadataTask::Movie {
+                            series_id: series.id.clone(),
+                            entry_id: entry.id.clone(),
+                            name: entry.name.clone(),
+                            hints: path_hints(&path),
+                            path,
+                        });
+                    }
+                    EntryKind::Season => {
+                        season_ordinal += 1;
+                        if !series.meta.fetched || !series.meta.matched || entry.meta.fetched {
+                            continue;
+                        }
+                        let Some(tmdb_id) = series.meta.tmdb_id else {
+                            continue;
+                        };
+                        let season_number = entry
+                            .meta
+                            .season_number
+                            .or_else(|| crate::metadata::parse_season_number(&entry.name))
+                            .or_else(|| {
+                                crate::metadata::parse_season_number(&crate::library::file_name(&entry.folder))
+                            })
+                            .unwrap_or(season_ordinal);
+                        let items = entry
+                            .items
+                            .iter()
+                            .map(|item| SeasonItem { path: item.path.clone(), name: item.name.clone() })
+                            .collect();
+                        tasks.push(MetadataTask::Season {
+                            series_id: series.id.clone(),
+                            entry_id: entry.id.clone(),
+                            tmdb_id,
+                            season_number,
+                            items,
+                        });
+                    }
+                    EntryKind::Movie => {}
+                }
+            }
+        }
+        tasks
+    }
+
+    pub fn retry_metadata(&self, has_tmdb: bool, has_omdb: bool) {
+        let needs_omdb = |meta: &TitleMetadata| {
+            has_omdb
+                && meta.source.as_deref() == Some("tmdb")
+                && meta.ratings.rotten_tomatoes.is_none()
+                && meta.ratings.metacritic.is_none()
+        };
+        let changed = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let mut changed = false;
+            for series in &mut state.series {
+                let has_seasons = series.entries.iter().any(|entry| entry.kind == EntryKind::Season);
+                let retry_series = series.meta.fetched
+                    && (!series.meta.matched
+                        || (series.meta.tmdb_id.is_none() && (has_seasons || has_tmdb))
+                        || (has_tmdb && needs_omdb(&series.meta)));
+                if has_seasons && retry_series {
+                    series.meta.fetched = false;
+                    series.meta.matched = false;
+                    changed = true;
+                }
+                let series_ready = !retry_series
+                    && series.meta.fetched
+                    && series.meta.matched
+                    && series.meta.tmdb_id.is_some();
+                for entry in &mut series.entries {
+                    let retry = match entry.kind {
+                        EntryKind::Movie => {
+                            entry.meta.fetched
+                                && (!entry.meta.matched
+                                    || (has_tmdb && entry.meta.tmdb_id.is_none())
+                                    || (has_tmdb && needs_omdb(&entry.meta)))
+                        }
+                        EntryKind::Season => {
+                            series_ready && entry.meta.fetched && !entry.meta.matched
+                        }
+                    };
+                    if retry {
+                        entry.meta.fetched = false;
+                        changed = true;
+                    }
+                }
+            }
+            changed
+        };
+        if changed {
+            self.bump();
+            self.save();
+        }
+    }
+
+    pub fn apply_series_metadata(&self, series_id: &str, meta: TitleMetadata) {
+        let applied = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let Some(series) = state.series.iter_mut().find(|series| series.id == series_id) else {
+                return;
+            };
+            let previous_tmdb = series.meta.tmdb_id;
+            let tmdb_changed = previous_tmdb != meta.tmdb_id;
+            series.meta = meta;
+            let matched_tmdb = series.meta.matched && series.meta.tmdb_id.is_some();
+            if !matched_tmdb || tmdb_changed {
+                for entry in &mut series.entries {
+                    if entry.kind == EntryKind::Season {
+                        let season_number = entry.meta.season_number;
+                        entry.meta = TitleMetadata {
+                            season_number,
+                            fetched: !matched_tmdb,
+                            ..Default::default()
+                        };
+                    }
+                }
+            }
+            true
+        };
+        if applied {
+            self.bump();
+            self.save();
+        }
+    }
+
+    pub fn apply_movie_metadata(&self, series_id: &str, entry_id: &str, meta: TitleMetadata) {
+        let applied = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let Some(entry) = state
+                .series
+                .iter_mut()
+                .find(|series| series.id == series_id)
+                .and_then(|series| series.entries.iter_mut().find(|entry| entry.id == entry_id))
+            else {
+                return;
+            };
+            if entry.kind != EntryKind::Movie {
+                return;
+            }
+            entry.meta = meta;
+            if entry.meta.matched
+                && let Some(title) = entry
+                    .meta
+                    .title
+                    .clone()
+                    .filter(|title| !title.trim().is_empty())
+            {
+                entry.name = title.clone();
+                if let Some(item) = entry.items.first_mut() {
+                    item.name = title;
+                    item.online = true;
+                }
+            }
+            true
+        };
+        if applied {
+            self.bump();
+            self.save();
+        }
+    }
+
+    pub fn apply_season_metadata(
+        &self,
+        series_id: &str,
+        entry_id: &str,
+        meta: TitleMetadata,
+        updates: BTreeMap<String, EpisodeUpdate>,
+    ) {
+        let applied = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let Some(entry) = state
+                .series
+                .iter_mut()
+                .find(|series| series.id == series_id)
+                .and_then(|series| series.entries.iter_mut().find(|entry| entry.id == entry_id))
+            else {
+                return;
+            };
+            if entry.kind != EntryKind::Season {
+                return;
+            }
+            let matched = meta.matched;
+            entry.meta = meta;
+            let season_number = entry.meta.season_number;
+            if matched {
+                for item in &mut entry.items {
+                    let Some(update) = updates.get(&item.path) else {
+                        continue;
+                    };
+                    item.online = true;
+                    if let Some(title) = update.title.clone().filter(|title| !title.trim().is_empty()) {
+                        item.name = title;
+                    }
+                    item.overview = update.overview.clone();
+                    item.air_date = update.air_date.clone();
+                    item.rating = update.rating;
+                    item.episode_number = update.episode_number;
+                    item.season_number = season_number;
+                    if let Some(still) = &update.still {
+                        item.thumb = Some(still.clone());
+                        item.thumb_online = true;
+                        item.thumb_mtime = None;
+                    }
+                }
+            }
+            true
+        };
+        if applied {
+            self.bump();
+            self.save();
+        }
     }
 
     /// Forces a pending progress write, called when playback changes hands.
@@ -822,8 +1251,11 @@ fn merge_scan(entry: &mut Entry, scanned: Vec<MediaItem>) -> bool {
     }
     let known: BTreeMap<String, MediaItem> =
         entry.items.drain(..).map(|item| (item.path.clone(), item)).collect();
+    let scanned_paths: HashSet<&str> = scanned.iter().map(|item| item.path.as_str()).collect();
+    let membership_changed = scanned.len() != known.len()
+        || known.keys().any(|path| !scanned_paths.contains(path.as_str()));
     let mut items = Vec::with_capacity(scanned.len());
-    let mut changed = scanned.len() != known.len();
+    let mut changed = membership_changed;
     for item in scanned {
         match known.get(&item.path) {
             Some(existing) => {
@@ -841,6 +1273,10 @@ fn merge_scan(entry: &mut Entry, scanned: Vec<MediaItem>) -> bool {
         }
     }
     entry.items = items;
+    if membership_changed && entry.kind == EntryKind::Season {
+        entry.meta.fetched = false;
+        entry.meta.matched = false;
+    }
     changed
 }
 
@@ -898,9 +1334,12 @@ fn trim_common_prefix(names: &[String]) -> Vec<String> {
 /// The video files of a folder, in natural order, with shared prefixes
 /// trimmed from their names.
 fn scan_folder(folder: &Path) -> Vec<MediaItem> {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return Vec::new();
-    };
+    scan_folder_checked(folder).unwrap_or_default()
+}
+
+/// Like `scan_folder`, but reports when the folder itself cannot be read.
+fn scan_folder_checked(folder: &Path) -> std::io::Result<Vec<MediaItem>> {
+    let entries = std::fs::read_dir(folder)?;
     let mut files: Vec<String> = entries
         .flatten()
         .map(|entry| entry.path())
@@ -914,7 +1353,7 @@ fn scan_folder(folder: &Path) -> Vec<MediaItem> {
     files.sort_by(|a, b| crate::library::natural_cmp(&file_stem(a), &file_stem(b)));
     let stems: Vec<String> = files.iter().map(|path| file_stem(path)).collect();
     let names = trim_common_prefix(&stems);
-    files
+    Ok(files
         .into_iter()
         .zip(names)
         .map(|(path, name)| MediaItem {
@@ -928,24 +1367,65 @@ fn scan_folder(folder: &Path) -> Vec<MediaItem> {
             thumb: None,
             thumb_mtime: None,
             probed: false,
+            overview: None,
+            air_date: None,
+            rating: None,
+            season_number: None,
+            episode_number: None,
+            online: false,
+            thumb_online: false,
         })
-        .collect()
+        .collect())
 }
 
 fn card_detail(entry: &Entry, item: &MediaItem, position: usize) -> String {
     let mut parts = Vec::new();
     match entry.kind {
-        EntryKind::Season => parts.push(format!("Episode {}", position + 1)),
-        EntryKind::Movie => {
-            if !item.contributors.is_empty() {
-                parts.push(item.contributors.join(", "));
+        EntryKind::Season => {
+            let episode = item.episode_number.unwrap_or(position as i32 + 1);
+            let season = item.season_number.or(entry.meta.season_number);
+            match season {
+                Some(0) => parts.push(format!("Special {episode}")),
+                Some(season) => parts.push(format!("S{season} E{episode}")),
+                None => parts.push(format!("Episode {episode}")),
+            }
+            if let Some(air_date) = item.air_date.as_deref().filter(|date| !date.is_empty()) {
+                parts.push(air_date.to_string());
             }
         }
+        EntryKind::Movie => {
+            if let Some(year) = entry.meta.year {
+                parts.push(year.to_string());
+            }
+            if !item.contributors.is_empty() {
+                parts.push(item.contributors.join(", "));
+            } else if !entry.meta.creators.is_empty() {
+                let names: Vec<&str> = entry.meta.creators.iter().take(2).map(|person| person.name.as_str()).collect();
+                parts.push(names.join(", "));
+            }
+        }
+    }
+    if let Some(rating) = item.rating {
+        parts.push(format!("★ {rating:.1}"));
     }
     if item.duration > 0.0 {
         parts.push(crate::ui::format_time(item.duration));
     }
     parts.join(" · ")
+}
+
+fn path_hints(path: &str) -> Vec<String> {
+    let mut hints = Vec::new();
+    let path = Path::new(path);
+    for part in [path.file_name(), path.parent().and_then(Path::file_name)] {
+        if let Some(name) = part.map(|name| name.to_string_lossy().into_owned())
+            && !name.is_empty()
+            && !hints.contains(&name)
+        {
+            hints.push(name);
+        }
+    }
+    hints
 }
 
 fn next_season_name(series: &[Series], target: &SeriesTarget) -> String {
@@ -1353,6 +1833,35 @@ mod tests {
     }
 
     #[test]
+    fn refreshing_a_season_picks_up_added_and_removed_files() {
+        let store = LibraryStore::load(None);
+        let dir = temp_dir("refresh-entry");
+        let first = touch(&dir, "Ep 1.mkv");
+        let second = touch(&dir, "Ep 2.mkv");
+        store
+            .add_folder(&SeriesTarget::New("Show".into()), EntryKind::Season, dir.to_str().unwrap())
+            .unwrap();
+        let series_id = store.view().series[0].id.clone();
+        let entry_id = store.view().series[0].entries[0].id.clone();
+        // Nothing changed on disk yet, so a refresh reports no change.
+        assert_eq!(store.refresh_entry(&series_id, &entry_id), Ok(false));
+        std::fs::remove_file(&first).unwrap();
+        let third = touch(&dir, "Ep 3.mkv");
+        assert_eq!(store.refresh_entry(&series_id, &entry_id), Ok(true));
+        let kept: Vec<String> = store.state.lock().unwrap().series[0].entries[0]
+            .items
+            .iter()
+            .map(|item| item.path.clone())
+            .collect();
+        assert_eq!(kept, vec![second, third]);
+        // A folder that disappeared reports an error instead of emptying the
+        // season.
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(store.refresh_entry(&series_id, &entry_id).is_err());
+        assert_eq!(store.state.lock().unwrap().series[0].entries[0].items.len(), 2);
+    }
+
+    #[test]
     fn entries_can_be_reordered() {
         let store = LibraryStore::load(None);
         let root = temp_dir("reorder");
@@ -1397,5 +1906,376 @@ mod tests {
             .unwrap();
         assert_eq!(store.view().series.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metadata_tasks_and_results_enrich_series_and_episodes() {
+        let store = LibraryStore::load(None);
+        let root = temp_dir("metadata");
+        let season = root.join("Show (2023)").join("Season 1");
+        std::fs::create_dir_all(&season).unwrap();
+        let first = touch(&season, "Show - 01.mkv");
+        let second = touch(&season, "Show - 02.mkv");
+        store
+            .add_folder(&SeriesTarget::New("Show".into()), EntryKind::Season, season.to_str().unwrap())
+            .unwrap();
+        let series_id = store.view().series[0].id.clone();
+        let entry_id = store.view().series[0].entries[0].id.clone();
+        let tasks = store.metadata_tasks();
+        assert!(tasks.iter().any(|task| matches!(
+            task,
+            MetadataTask::Series { series_id: id, hints, .. }
+                if id == &series_id && hints.iter().any(|hint| hint.contains("Show (2023)"))
+        )));
+        let still = touch(&root, "still.jpg");
+        store.apply_series_metadata(
+            &series_id,
+            TitleMetadata {
+                tmdb_id: Some(42),
+                imdb_id: Some("tt1".into()),
+                title: Some("Show".into()),
+                overview: Some("Overview".into()),
+                year: Some(2023),
+                end_year: Some(2024),
+                content_rating: Some("TV-14".into()),
+                genres: vec!["Drama".into()],
+                ratings: Ratings { tmdb: Some(8.2), imdb: Some(8.4), ..Default::default() },
+                backdrop: Some("backdrop.jpg".into()),
+                poster: Some("poster.jpg".into()),
+                cast: vec![Person { name: "Actor".into(), character: Some("Hero".into()), ..Default::default() }],
+                fetched: true,
+                matched: true,
+                ..Default::default()
+            },
+        );
+        let view = store.view();
+        let series = &view.series[0];
+        assert_eq!(series.name, "Show");
+        assert_eq!(series.thumb.as_deref(), Some("backdrop.jpg"));
+        assert_eq!(series.overview.as_deref(), Some("Overview"));
+        assert_eq!(series.end_year, Some(2024));
+        assert_eq!(series.cast[0].character.as_deref(), Some("Hero"));
+        let season_task = store
+            .metadata_tasks()
+            .into_iter()
+            .find_map(|task| match task {
+                MetadataTask::Season { entry_id: id, season_number, items, .. } if id == entry_id => {
+                    Some((season_number, items))
+                }
+                _ => None,
+            })
+            .expect("season task after series match");
+        assert_eq!(season_task.0, 1);
+        assert_eq!(season_task.1.len(), 2);
+        store.apply_season_metadata(
+            &series_id,
+            &entry_id,
+            TitleMetadata {
+                tmdb_id: Some(42),
+                season_number: Some(1),
+                fetched: true,
+                matched: true,
+                ..Default::default()
+            },
+            BTreeMap::from([
+                (
+                    first.clone(),
+                    EpisodeUpdate {
+                        title: Some("Pilot".into()),
+                        overview: Some("First episode".into()),
+                        air_date: Some("2023-01-01".into()),
+                        rating: Some(8.5),
+                        still: Some(still.clone()),
+                        episode_number: Some(1),
+                    },
+                ),
+                (
+                    second.clone(),
+                    EpisodeUpdate {
+                        title: Some("Second".into()),
+                        episode_number: Some(2),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+        );
+        let view = store.view();
+        let entry = &view.series[0].entries[0];
+        assert_eq!(entry.items[0].title, "Pilot");
+        assert!(entry.items[0].detail.contains("S1 E1"));
+        assert!(entry.items[0].detail.contains("2023-01-01"));
+        assert_eq!(entry.items[0].overview.as_deref(), Some("First episode"));
+        assert_eq!(entry.items[0].thumb.as_deref(), Some(still.as_str()));
+        assert_eq!(entry.items[1].title, "Second");
+        assert!(store.metadata_tasks().iter().all(|task| !matches!(task, MetadataTask::Season { .. })));
+        store.apply_probe(
+            &first,
+            1440.0,
+            Some("Container title".into()),
+            Vec::new(),
+            Vec::new(),
+            (1920, 1080),
+            Some("local.png".into()),
+            None,
+        );
+        let view = store.view();
+        let item = &view.series[0].entries[0].items[0];
+        assert_eq!(item.title, "Pilot");
+        assert_eq!(item.thumb.as_deref(), Some(still.as_str()));
+        assert_eq!(view.series[0].resolution, "1080p");
+        let loaded = store.state.lock().unwrap();
+        let stored = &loaded.series[0].entries[0].items[0];
+        assert!(stored.online);
+        assert!(stored.thumb_online);
+        assert_eq!(stored.duration, 1440.0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn retry_unmatched_metadata_reschedules_series_seasons_and_movies() {
+        let store = LibraryStore::load(None);
+        let root = temp_dir("retry");
+        let season = root.join("Show").join("Season 1");
+        std::fs::create_dir_all(&season).unwrap();
+        touch(&season, "Ep 1.mkv");
+        store
+            .add_folder(&SeriesTarget::New("Show".into()), EntryKind::Season, season.to_str().unwrap())
+            .unwrap();
+        let series_id = store.view().series[0].id.clone();
+        let entry_id = store.view().series[0].entries[0].id.clone();
+        store.apply_series_metadata(
+            &series_id,
+            TitleMetadata { fetched: true, matched: false, ..Default::default() },
+        );
+        assert!(store.metadata_tasks().is_empty());
+        store.retry_metadata(false, false);
+        assert!(store.metadata_tasks().iter().any(|task| matches!(task, MetadataTask::Series { .. })));
+        store.apply_series_metadata(
+            &series_id,
+            TitleMetadata { tmdb_id: Some(7), fetched: true, matched: true, ..Default::default() },
+        );
+        assert!(store
+            .metadata_tasks()
+            .iter()
+            .any(|task| matches!(task, MetadataTask::Season { season_number: 1, .. })));
+        store.apply_season_metadata(
+            &series_id,
+            &entry_id,
+            TitleMetadata {
+                tmdb_id: Some(7),
+                season_number: Some(1),
+                fetched: true,
+                matched: false,
+                ..Default::default()
+            },
+            BTreeMap::new(),
+        );
+        assert!(store.metadata_tasks().is_empty());
+        store.retry_metadata(false, false);
+        assert!(store
+            .metadata_tasks()
+            .iter()
+            .any(|task| matches!(task, MetadataTask::Season { season_number: 1, .. })));
+        let movie_dir = root.join("Film (2010)");
+        std::fs::create_dir_all(&movie_dir).unwrap();
+        touch(&movie_dir, "Film.mkv");
+        store
+            .add_folder(&SeriesTarget::New("Film".into()), EntryKind::Movie, movie_dir.to_str().unwrap())
+            .unwrap();
+        let movie_series_id = store.view().series.iter().find(|series| series.name == "Film").unwrap().id.clone();
+        let movie_entry_id = store
+            .view()
+            .series
+            .iter()
+            .find(|series| series.id == movie_series_id)
+            .unwrap()
+            .entries[0]
+            .id
+            .clone();
+        assert!(store
+            .metadata_tasks()
+            .iter()
+            .any(|task| matches!(task, MetadataTask::Movie { entry_id, .. } if entry_id == &movie_entry_id)));
+        store.apply_movie_metadata(
+            &movie_series_id,
+            &movie_entry_id,
+            TitleMetadata { fetched: true, matched: false, ..Default::default() },
+        );
+        assert!(!store
+            .metadata_tasks()
+            .iter()
+            .any(|task| matches!(task, MetadataTask::Movie { entry_id, .. } if entry_id == &movie_entry_id)));
+        store.retry_metadata(false, false);
+        assert!(store
+            .metadata_tasks()
+            .iter()
+            .any(|task| matches!(task, MetadataTask::Movie { entry_id, .. } if entry_id == &movie_entry_id)));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn retry_metadata_upgrades_movies_when_new_keys_are_available() {
+        let store = LibraryStore::load(None);
+        let root = temp_dir("retry-upgrade");
+        let movie_dir = root.join("Film (2010)");
+        std::fs::create_dir_all(&movie_dir).unwrap();
+        touch(&movie_dir, "Film.mkv");
+        store
+            .add_folder(&SeriesTarget::New("Film".into()), EntryKind::Movie, movie_dir.to_str().unwrap())
+            .unwrap();
+        let series_id = store.view().series[0].id.clone();
+        let entry_id = store.view().series[0].entries[0].id.clone();
+        let has_movie_task = |store: &LibraryStore| {
+            store.metadata_tasks().iter().any(|task| {
+                matches!(task, MetadataTask::Movie { entry_id: id, .. } if id == &entry_id)
+            })
+        };
+        store.apply_movie_metadata(
+            &series_id,
+            &entry_id,
+            TitleMetadata {
+                tmdb_id: Some(9),
+                ratings: Ratings { tmdb: Some(7.5), ..Default::default() },
+                fetched: true,
+                matched: true,
+                source: Some("tmdb".into()),
+                ..Default::default()
+            },
+        );
+        assert!(!has_movie_task(&store));
+        store.retry_metadata(true, false);
+        assert!(!has_movie_task(&store));
+        store.retry_metadata(true, true);
+        assert!(has_movie_task(&store));
+        store.apply_movie_metadata(
+            &series_id,
+            &entry_id,
+            TitleMetadata {
+                tmdb_id: Some(9),
+                ratings: Ratings { tmdb: Some(7.5), rotten_tomatoes: Some(91), ..Default::default() },
+                fetched: true,
+                matched: true,
+                source: Some("tmdb".into()),
+                ..Default::default()
+            },
+        );
+        store.retry_metadata(true, true);
+        assert!(!has_movie_task(&store));
+        store.apply_movie_metadata(
+            &series_id,
+            &entry_id,
+            TitleMetadata {
+                fetched: true,
+                matched: true,
+                source: Some("omdb".into()),
+                ..Default::default()
+            },
+        );
+        store.retry_metadata(false, true);
+        assert!(!has_movie_task(&store));
+        store.retry_metadata(true, true);
+        assert!(has_movie_task(&store));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rescanning_a_changed_season_invalidates_episode_metadata() {
+        let store = LibraryStore::load(None);
+        let root = temp_dir("season-invalidate");
+        let season = root.join("Show").join("Season 1");
+        std::fs::create_dir_all(&season).unwrap();
+        touch(&season, "Ep 1.mkv");
+        store
+            .add_folder(&SeriesTarget::New("Show".into()), EntryKind::Season, season.to_str().unwrap())
+            .unwrap();
+        let series_id = store.view().series[0].id.clone();
+        let entry_id = store.view().series[0].entries[0].id.clone();
+        store.apply_series_metadata(
+            &series_id,
+            TitleMetadata { tmdb_id: Some(5), fetched: true, matched: true, ..Default::default() },
+        );
+        store.apply_season_metadata(
+            &series_id,
+            &entry_id,
+            TitleMetadata {
+                tmdb_id: Some(5),
+                season_number: Some(1),
+                fetched: true,
+                matched: true,
+                ..Default::default()
+            },
+            BTreeMap::new(),
+        );
+        assert!(store.metadata_tasks().iter().all(|task| !matches!(task, MetadataTask::Season { .. })));
+        touch(&season, "Ep 2.mkv");
+        assert_eq!(store.refresh_entry(&series_id, &entry_id), Ok(true));
+        {
+            let state = store.state.lock().unwrap();
+            let entry = &state.series[0].entries[0];
+            assert!(!entry.meta.fetched);
+            assert!(!entry.meta.matched);
+        }
+        assert!(store.metadata_tasks().iter().any(|task| matches!(task, MetadataTask::Season { .. })));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn movie_metadata_enriches_a_single_movie_series() {
+        let store = LibraryStore::load(None);
+        let root = temp_dir("movie-metadata");
+        let folder = root.join("Heat (1995)");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = touch(&folder, "Heat.1995.mkv");
+        store
+            .add_folder(&SeriesTarget::New("Heat".into()), EntryKind::Movie, folder.to_str().unwrap())
+            .unwrap();
+        let series_id = store.view().series[0].id.clone();
+        let entry_id = store.view().series[0].entries[0].id.clone();
+        assert!(store
+            .metadata_tasks()
+            .iter()
+            .any(|task| matches!(task, MetadataTask::Movie { entry_id: id, .. } if id == &entry_id)));
+        store.apply_movie_metadata(
+            &series_id,
+            &entry_id,
+            TitleMetadata {
+                tmdb_id: Some(949),
+                title: Some("Heat".into()),
+                overview: Some("A crew of thieves.".into()),
+                year: Some(1995),
+                runtime: Some(10200.0),
+                ratings: Ratings { imdb: Some(8.3), rotten_tomatoes: Some(83), ..Default::default() },
+                backdrop: Some("heat-backdrop.jpg".into()),
+                fetched: true,
+                matched: true,
+                ..Default::default()
+            },
+        );
+        let view = store.view();
+        let series = &view.series[0];
+        assert_eq!(series.name, "Heat");
+        assert_eq!(series.thumb.as_deref(), Some("heat-backdrop.jpg"));
+        assert_eq!(series.overview.as_deref(), Some("A crew of thieves."));
+        assert_eq!(series.entries[0].name, "Heat");
+        assert_eq!(series.entries[0].items[0].title, "Heat");
+        assert_eq!(series.runtime, 10200.0);
+        store.apply_probe(
+            &file,
+            10200.0,
+            Some("Container title".into()),
+            Vec::new(),
+            Vec::new(),
+            (1920, 1080),
+            None,
+            None,
+        );
+        let view = store.view();
+        assert_eq!(view.series[0].entries[0].items[0].title, "Heat");
+        let loaded = store.state.lock().unwrap();
+        let stored = &loaded.series[0].entries[0].items[0];
+        assert!(stored.online);
+        assert_eq!(stored.name, "Heat");
+        assert_eq!(stored.duration, 10200.0);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -4,6 +4,7 @@
 //! every played item carries a progress bar along its thumbnail.
 
 use crate::media_library::{EntryKind, EntryView, ItemCard, LibraryView, SeriesView};
+use crate::metadata::Ratings;
 use crate::state::Shared;
 use crate::ui::split_button::{Glyph, SplitButton};
 use crate::ui::{artwork, dropdown, ellipsize, sheet, strip};
@@ -70,6 +71,8 @@ pub enum Action {
     CancelRename,
     RemoveSeries(String),
     RemoveEntry { series: String, entry: String },
+    /// Rescan a season folder for added or removed video files.
+    RefreshEntry { series: String, entry: String },
     /// Drag-reordered seasons and movies of a series, by entry id.
     ReorderEntries { series: String, order: Vec<String> },
     /// Open the Add source picker.
@@ -1095,7 +1098,8 @@ fn home_view(
         state,
         None,
         "Library",
-        HeaderControls { add: Some(None) },
+        HeaderControls { add: Some(None), ..HeaderControls::default() },
+        actions,
     );
     let body = below(rect, HEADER_H);
     ui.in_rect("home.body", body, |ui| {
@@ -1252,6 +1256,7 @@ fn continue_view(
         None,
         "Continue watching",
         HeaderControls::default(),
+        actions,
     );
     let body = below(rect, HEADER_H);
     ui.in_rect("continue.body", body, |ui| {
@@ -1299,6 +1304,10 @@ fn series_view(
 ) {
     let dark = ui.surface.darkness() > 0.5;
     let background = if dark { Color::hex(0x181818) } else { Color::hex(0xF6F6F6) };
+    let movie_only = series.seasons == 0
+        && series.movies == 1
+        && series.entries.len() == 1
+        && series.entries[0].kind == EntryKind::Movie;
     // The hero grows with the width so the cover crop stays the same shape
     // at every window size, but never takes more than about half of the
     // page height — a wide, short window must not swallow the content.
@@ -1428,16 +1437,53 @@ fn series_view(
     );
     ui.in_rect("series.list", list, |ui| {
         ScrollArea::new().id("library.series-scroll").show(ui, |ui| {
-            if !series.contributors.is_empty() {
+            if !series.ratings.is_empty() {
+                rating_chips(ui, &series.ratings);
+                ui.space(10.0);
+            }
+            if let Some(tagline) = series.tagline.as_deref().map(str::trim).filter(|tagline| !tagline.is_empty()) {
+                ui.secondary(&format!("“{tagline}”"));
+                ui.space(6.0);
+            }
+            if let Some(overview) = series.overview.as_deref().map(str::trim).filter(|overview| !overview.is_empty()) {
+                ui.secondary(overview);
+                ui.space(12.0);
+            }
+            let mut people: Vec<(&str, Option<&str>, Option<&str>)> = Vec::new();
+            for person in series.cast.iter().chain(series.creators.iter()) {
+                if people.len() >= 16 || people.iter().any(|(name, _, _)| *name == person.name.as_str()) {
+                    continue;
+                }
+                people.push((
+                    person.name.as_str(),
+                    person.character.as_deref().or(person.role.as_deref()),
+                    person.photo.as_deref(),
+                ));
+            }
+            if !people.is_empty() {
                 ui.strong("Cast and Crew");
                 ui.space(10.0);
-                ScrollArea::horizontal().id("library.cast").height(96.0).show(ui, |ui| {
-                    for name in &series.contributors {
-                        avatar_tile(ui, name);
+                ScrollArea::horizontal().id("library.cast").height(112.0).show(ui, |ui| {
+                    for (name, subtitle, photo) in &people {
+                        avatar_tile(ui, state, name, *subtitle, *photo);
                         ui.space(12.0);
                     }
                 });
                 ui.space(12.0);
+            } else if !series.contributors.is_empty() {
+                ui.strong("Cast and Crew");
+                ui.space(10.0);
+                ScrollArea::horizontal().id("library.cast").height(112.0).show(ui, |ui| {
+                    for name in &series.contributors {
+                        avatar_tile(ui, state, name, None, None);
+                        ui.space(12.0);
+                    }
+                });
+                ui.space(12.0);
+            }
+            if movie_only {
+                ui.space(16.0);
+                return;
             }
             if series.entries.is_empty() {
                 ui.secondary("This series has no folders yet. Add one with the button above.");
@@ -1447,6 +1493,17 @@ fn series_view(
             for entry in &series.entries {
                 let st = TextStyle::new(14.0).weight(Weight::Semibold);
                 ui.styled_text(&entry.name, st, ui.surface.text_color());
+                if !entry.ratings.is_empty() {
+                    ui.space(6.0);
+                    rating_chips(ui, &entry.ratings);
+                }
+                if let Some(overview) = entry.overview.as_deref().map(str::trim).filter(|overview| !overview.is_empty())
+                    && entry.kind == EntryKind::Movie
+                {
+                    ui.space(4.0);
+                    ui.secondary(overview);
+                }
+                ui.space(6.0);
                 // Each row keeps its own scroll position.
                 ui.scope_id(Id::new(entry.id.as_str()), |ui| {
                     card_row(ui, state, &entry.items, "library.row", card_w, actions, |card| {
@@ -1463,17 +1520,40 @@ fn series_view(
 /// The details line under a hero title.
 fn meta_line(series: &SeriesView) -> String {
     let mut parts = Vec::new();
-    if series.episodes > 0 {
-        parts.push(if series.episodes == 1 { "1 episode".into() } else { format!("{} episodes", series.episodes) });
+    let single_movie = series.seasons == 0 && series.movies == 1 && series.entries.len() == 1;
+    if let Some(year) = series.year {
+        match series.end_year {
+            Some(end) if end > year => parts.push(format!("{year}–{end}")),
+            _ => parts.push(year.to_string()),
+        }
     }
-    if series.movies > 0 {
-        parts.push(if series.movies == 1 { "1 movie".into() } else { format!("{} movies", series.movies) });
+    if let Some(rating) = series.content_rating.as_deref().filter(|rating| !rating.trim().is_empty()) {
+        parts.push(rating.to_string());
+    }
+    if let Some(rating) = best_rating(&series.ratings) {
+        parts.push(format!("★ {rating:.1}"));
+    }
+    if single_movie {
+        if series.movies > 0 {
+            parts.push("1 movie".into());
+        }
+    } else {
+        if series.episodes > 0 {
+            parts.push(if series.episodes == 1 { "1 episode".into() } else { format!("{} episodes", series.episodes) });
+        }
+        if series.movies > 0 {
+            parts.push(if series.movies == 1 { "1 movie".into() } else { format!("{} movies", series.movies) });
+        }
     }
     if series.runtime > 0.0 {
-        let total = series.runtime as i64;
-        let hours = total / 3600;
-        let minutes = (total % 3600) / 60;
-        parts.push(if hours > 0 { format!("{hours} hr {minutes} min") } else { format!("{minutes} min") });
+        if single_movie {
+            parts.push(format!("{} min", (series.runtime / 60.0).round() as i64));
+        } else {
+            let total = series.runtime as i64;
+            let hours = total / 3600;
+            let minutes = (total % 3600) / 60;
+            parts.push(if hours > 0 { format!("{hours} hr {minutes} min") } else { format!("{minutes} min") });
+        }
     }
     if !series.resolution.is_empty() {
         parts.push(series.resolution.clone());
@@ -1482,12 +1562,55 @@ fn meta_line(series: &SeriesView) -> String {
     parts.join("  ·  ")
 }
 
-/// One cast or crew chip: an initial monogram in a soft circle, the name
-/// beneath.
-fn avatar_tile(ui: &mut Ui, name: &str) {
+fn best_rating(ratings: &Ratings) -> Option<f64> {
+    ratings.imdb.or(ratings.tmdb)
+}
+
+fn rating_chips(ui: &mut Ui, ratings: &Ratings) {
+    let mut chips: Vec<(String, Color, Color)> = Vec::new();
+    if let Some(score) = ratings.imdb {
+        chips.push((format!("IMDb {score:.1}"), Color::hex(0xF5C518), Color::hex(0x171717)));
+    }
+    if let Some(score) = ratings.tmdb {
+        chips.push((format!("TMDB {score:.1}"), Color::hex(0x01B4E4), Color::WHITE));
+    }
+    if let Some(score) = ratings.rotten_tomatoes {
+        chips.push((format!("RT {score}%"), Color::hex(0xFA320A), Color::WHITE));
+    }
+    if let Some(score) = ratings.metacritic {
+        chips.push((format!("Meta {score}"), Color::hex(0x66CC33), Color::WHITE));
+    }
+    if chips.is_empty() {
+        return;
+    }
+    let st = TextStyle::new(11.5).weight(Weight::Semibold);
+    let layouts: Vec<_> = chips
+        .into_iter()
+        .map(|(label, background, foreground)| (ui.layout_text(&label, &st), background, foreground))
+        .collect();
+    let pad = 10.0;
+    let gap = 8.0;
+    let width = layouts.iter().map(|(layout, _, _)| layout.size.x + pad * 2.0).sum::<f32>()
+        + gap * (layouts.len().saturating_sub(1)) as f32;
+    let rect = ui.allocate(vec2(width, 26.0));
+    let mut p = ui.painter();
+    let mut x = rect.min.x;
+    for (layout, background, foreground) in &layouts {
+        let w = layout.size.x + pad * 2.0;
+        let chip = Rect::from_min_size(vec2(x, rect.min.y + 1.0), vec2(w, 24.0));
+        p.fill(chip, Corner::Capsule, *background);
+        p.text_centered(chip, layout, *foreground, 1.0);
+        x += w + gap;
+    }
+}
+
+/// One cast or crew chip: a photo when available, otherwise an initial
+/// monogram, with the name and role beneath.
+fn avatar_tile(ui: &mut Ui, state: &mut LibraryUi, name: &str, subtitle: Option<&str>, photo: Option<&str>) {
     const SIZE: f32 = 56.0;
-    const LABEL: f32 = 30.0;
-    let response = ui.allocate_response(vec2(SIZE, SIZE + LABEL), Sense::Hover);
+    const TILE_W: f32 = 92.0;
+    const LABEL: f32 = 42.0;
+    let response = ui.allocate_response(vec2(TILE_W, SIZE + LABEL), Sense::Hover);
     let circle = Rect::from_center_size(
         vec2(response.rect.center().x, response.rect.min.y + SIZE * 0.5),
         Vec2::splat(SIZE),
@@ -1500,24 +1623,67 @@ fn avatar_tile(ui: &mut Ui, name: &str) {
         .collect();
     let st = TextStyle::new(18.0).weight(Weight::Semibold);
     let layout = ui.layout_text(&initials, &st);
+    let image = photo
+        .map(|photo| photo.to_string())
+        .and_then(|photo| thumbnail(state, ui.ctx, &Some(photo)));
     let name_st = TextStyle::new(10.5);
-    let short = ellipsize(ui.ctx, name, &name_st, 72.0);
+    let short = ellipsize(ui.ctx, name, &name_st, TILE_W);
     let name_layout = ui.layout_text(&short, &name_st);
+    let sub_st = TextStyle::new(9.5);
+    let subtitle = subtitle.map(str::trim).filter(|subtitle| !subtitle.is_empty());
+    let sub_short = subtitle.map(|subtitle| ellipsize(ui.ctx, subtitle, &sub_st, TILE_W));
+    let sub_layout = sub_short.as_deref().map(|subtitle| ui.layout_text(subtitle, &sub_st));
     let text_color = ui.surface.text_color();
     let faded = text_color.fade(0.6);
+    let dim = text_color.fade(0.45);
     let accent = ui.ctx.theme.accent;
     let mut p = ui.painter();
-    p.gradient(circle, Corner::Capsule, accent.fade(0.75), accent.fade(0.45), vec2(0.0, 1.0));
-    p.text_centered(circle, &layout, Color::WHITE, 1.0);
+    if let Some((image, width, height)) = image {
+        let mask = p.add_mask(circle, Corner::Capsule, false, Default::default());
+        p.with_mask(mask, |p| {
+            p.image(circle, 0.0, image, artwork::cover_uv(width, height, circle), Color::WHITE);
+        });
+    } else {
+        p.gradient(circle, Corner::Capsule, accent.fade(0.75), accent.fade(0.45), vec2(0.0, 1.0));
+        p.text_centered(circle, &layout, Color::WHITE, 1.0);
+    }
     p.text_centered(
         Rect::from_min_size(
-            vec2(response.rect.center().x - 36.0, circle.max.y + 4.0),
-            vec2(72.0, 14.0),
+            vec2(response.rect.center().x - TILE_W * 0.5, circle.max.y + 4.0),
+            vec2(TILE_W, 14.0),
         ),
         &name_layout,
         faded,
         1.0,
     );
+    if let Some(layout) = &sub_layout {
+        p.text_centered(
+            Rect::from_min_size(
+                vec2(response.rect.center().x - TILE_W * 0.5, circle.max.y + 17.0),
+                vec2(TILE_W, 12.0),
+            ),
+            layout,
+            dim,
+            1.0,
+        );
+    }
+}
+
+fn entry_meta_line(entry: &EntryView) -> String {
+    let mut parts = Vec::new();
+    if let Some(year) = entry.year {
+        parts.push(year.to_string());
+    }
+    if let Some(runtime) = entry.runtime
+        && runtime > 0.0
+    {
+        parts.push(format!("{} min", (runtime / 60.0).round() as i64));
+    }
+    if let Some(rating) = entry.content_rating.as_deref().filter(|rating| !rating.trim().is_empty()) {
+        parts.push(rating.to_string());
+    }
+    parts.extend(entry.genres.iter().take(4).cloned());
+    parts.join("  ·  ")
 }
 
 /// One season or movie folder, as a list of episode rows.
@@ -1536,7 +1702,11 @@ fn season_view(
         state,
         Some((&series.name, Nav::Series(series.id.clone()))),
         &entry.name,
-        HeaderControls::default(),
+        HeaderControls {
+            refresh: Some((series.id.clone(), entry.id.clone())),
+            ..HeaderControls::default()
+        },
+        actions,
     );
     let body = below(rect, HEADER_H);
     ui.in_rect("season.body", body, |ui| {
@@ -1545,12 +1715,30 @@ fn season_view(
             return;
         }
         ScrollArea::new().id("library.season-scroll").show(ui, |ui| {
+            if !entry.ratings.is_empty() {
+                rating_chips(ui, &entry.ratings);
+                ui.space(10.0);
+            }
+            let meta = entry_meta_line(entry);
+            if !meta.is_empty() {
+                ui.secondary(&meta);
+                ui.space(6.0);
+            }
+            if let Some(tagline) = entry.tagline.as_deref().map(str::trim).filter(|tagline| !tagline.is_empty()) {
+                ui.secondary(&format!("“{tagline}”"));
+                ui.space(6.0);
+            }
+            if let Some(overview) = entry.overview.as_deref().map(str::trim).filter(|overview| !overview.is_empty()) {
+                ui.secondary(overview);
+                ui.space(12.0);
+            }
             for (position, card) in entry.items.iter().enumerate() {
                 episode_row(
                     ui,
                     state,
                     card,
                     position,
+                    entry.kind == EntryKind::Season,
                     shared.library.progress_for(&card.path),
                     actions,
                 );
@@ -1567,11 +1755,13 @@ struct HeaderControls {
     /// Outer `Some` shows the add button; the inner one is the series the
     /// folder joins, or none for a brand-new series.
     add: Option<Option<String>>,
+    /// Shows a Refresh button that rescans this season folder.
+    refresh: Option<(String, String)>,
 }
 
-/// The content header: an Apple-style back chevron, the title, and an
-/// optional add button on the right. Series are managed from the sidebar's
-/// right-click menu instead of a header button.
+/// The content header: an Apple-style back chevron, the title, and optional
+/// controls on the right. Series are managed from the sidebar's right-click
+/// menu instead of a header button.
 fn page_header(
     ui: &mut Ui,
     rect: Rect,
@@ -1579,6 +1769,7 @@ fn page_header(
     back: Option<(&str, Nav)>,
     title: &str,
     controls: HeaderControls,
+    actions: &mut Vec<Action>,
 ) {
     let header = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER_H));
     let title_style = TextStyle::new(21.0).weight(Weight::Bold);
@@ -1609,6 +1800,19 @@ fn page_header(
             ui.in_rect("library.header.add", button_rect, move |ui| {
                 if ui.add(Button::new("Add a film").icon(Icon::Plus)).clicked() {
                     state.begin_pick(series);
+                }
+            });
+        }
+        if let Some((series, entry)) = &controls.refresh {
+            let button_rect = Rect::from_center_size(
+                vec2(header.max.x - 48.0, title_center),
+                vec2(96.0, 32.0),
+            );
+            let series = series.clone();
+            let entry = entry.clone();
+            ui.in_rect("library.header.refresh", button_rect, move |ui| {
+                if ui.add(Button::new("Refresh")).clicked() {
+                    actions.push(Action::RefreshEntry { series, entry });
                 }
             });
         }
@@ -1817,20 +2021,25 @@ fn show_series_card(ui: &mut Ui, state: &mut LibraryUi, series: &SeriesView, car
 }
 
 /// One row in a season: small thumbnail with its progress bar, the episode
-/// number and title, and the detail line. Clicking plays the file.
+/// number and title, the detail line and an optional overview. Clicking plays
+/// the file.
 fn episode_row(
     ui: &mut Ui,
     state: &mut LibraryUi,
     card: &ItemCard,
     position: usize,
+    numbered: bool,
     progress: Option<crate::media_library::Progress>,
     actions: &mut Vec<Action>,
 ) {
     const THUMB_W: f32 = 160.0;
     const ROW_THUMB_H: f32 = 90.0;
-    const ROW_H: f32 = 106.0;
+    const BASE_H: f32 = 106.0;
+    const OVERVIEW_H: f32 = 128.0;
+    let overview = card.overview.as_deref().map(str::trim).filter(|overview| !overview.is_empty());
+    let row_h = if overview.is_some() { OVERVIEW_H } else { BASE_H };
     let width = ui.available_width();
-    let response = ui.allocate_response(vec2(width, ROW_H), Sense::Click);
+    let response = ui.allocate_response(vec2(width, row_h), Sense::Click);
     if let Some(node) = ui.access(response.id, Role::Button, response.rect) {
         node.label(&card.title);
     }
@@ -1840,20 +2049,24 @@ fn episode_row(
     }
     let hover = ui.ctx.animate_bool(response.id.with("hover"), response.hovered, Tuning::SNAP);
     let thumb = Rect::from_min_size(
-        response.rect.min + vec2(6.0, (ROW_H - ROW_THUMB_H) * 0.5),
+        response.rect.min + vec2(6.0, (row_h - ROW_THUMB_H) * 0.5),
         vec2(THUMB_W, ROW_THUMB_H),
     );
     let title_style = TextStyle::new(13.0).weight(Weight::Medium);
     let detail_style = TextStyle::new(11.5);
-    let title = ellipsize(
-        ui.ctx,
-        &format!("{}. {}", position + 1, card.title),
-        &title_style,
-        width - THUMB_W - 44.0,
-    );
-    let detail = ellipsize(ui.ctx, &card.detail, &detail_style, width - THUMB_W - 44.0);
+    let text_w = (width - THUMB_W - 44.0).max(0.0);
+    let display_title = if numbered {
+        let number = card.episode_number.unwrap_or(position as i32 + 1);
+        format!("{number}. {}", card.title)
+    } else {
+        card.title.clone()
+    };
+    let title = ellipsize(ui.ctx, &display_title, &title_style, text_w);
+    let detail = ellipsize(ui.ctx, &card.detail, &detail_style, text_w);
+    let overview_short = overview.map(|overview| ellipsize(ui.ctx, overview, &detail_style, text_w));
     let title_layout = ui.layout_text(&title, &title_style);
     let detail_layout = ui.layout_text(&detail, &detail_style);
+    let overview_layout = overview_short.as_deref().map(|overview| ui.layout_text(overview, &detail_style));
     let image = thumbnail(state, ui.ctx, &card.thumb);
 
     let dark = ui.surface.darkness() > 0.5;
@@ -1868,6 +2081,7 @@ fn episode_row(
     let text_color = ui.surface.text_color();
     let dim_color = text_color.fade(0.35);
     let faded = text_color.fade(0.6);
+    let overview_color = text_color.fade(0.55);
     let accent = ui.ctx.theme.accent;
     let mut p = ui.painter();
     p.fill(response.rect, 8.0, zebra);
@@ -1879,16 +2093,17 @@ fn episode_row(
         p.icon(thumb.center(), 22.0, Icon::Photo, dim_color);
     }
     artwork::progress_strip(&mut p, thumb, progress_fraction(progress), accent);
-    p.text(
-        vec2(thumb.max.x + 16.0, response.rect.min.y + 22.0),
-        &title_layout,
-        text_color,
-    );
-    p.text(
-        vec2(thumb.max.x + 16.0, response.rect.min.y + 44.0),
-        &detail_layout,
-        faded,
-    );
+    let text_x = thumb.max.x + 16.0;
+    let top = if overview.is_some() {
+        response.rect.min.y + 16.0
+    } else {
+        response.rect.min.y + 24.0
+    };
+    p.text(vec2(text_x, top), &title_layout, text_color);
+    p.text(vec2(text_x, top + 20.0), &detail_layout, faded);
+    if let Some(layout) = &overview_layout {
+        p.text(vec2(text_x, top + 40.0), layout, overview_color);
+    }
     if response.clicked {
         actions.push(Action::Play(card.path.clone()));
     }
@@ -1896,6 +2111,19 @@ fn episode_row(
 
 fn counts_text(series: &SeriesView) -> String {
     let mut parts = Vec::new();
+    let single_movie = series.seasons == 0 && series.movies == 1 && series.entries.len() == 1;
+    if single_movie {
+        if let Some(year) = series.year {
+            parts.push(year.to_string());
+        }
+        if let Some(rating) = best_rating(&series.ratings) {
+            parts.push(format!("★ {rating:.1}"));
+        }
+        if parts.is_empty() {
+            parts.push("1 movie".to_string());
+        }
+        return parts.join(" \u{b7} ");
+    }
     if series.seasons > 0 {
         parts.push(if series.seasons == 1 {
             "1 season".to_string()

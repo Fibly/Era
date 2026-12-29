@@ -83,6 +83,26 @@ impl Default for GlassSettings {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct MetadataSettings {
+    pub enabled: bool,
+    pub tmdb_api_key: crate::sources::Secret,
+    pub omdb_api_key: crate::sources::Secret,
+    pub language: String,
+}
+
+impl Default for MetadataSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            tmdb_api_key: Default::default(),
+            omdb_api_key: Default::default(),
+            language: "en-US".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub audio_layout: AudioLayout,
     pub playback_speed: f32,
@@ -94,6 +114,7 @@ pub struct Settings {
     pub autoplay: bool,
     pub glass: GlassSettings,
     pub sequence: crate::sequence::Settings,
+    pub metadata: MetadataSettings,
 }
 
 impl Default for Settings {
@@ -108,6 +129,7 @@ impl Default for Settings {
             autoplay: true,
             glass: GlassSettings::default(),
             sequence: Default::default(),
+            metadata: MetadataSettings::default(),
         }
     }
 }
