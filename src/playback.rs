@@ -281,7 +281,7 @@ fn resolve(shared: &Shared, request: &PlayRequest) -> Result<Resolved, String> {
             // fall back to it before starting from zero.
             if plan.resume.is_none() {
                 plan.resume =
-                    snapshot_resume(shared.jellyfin.snapshot(source_id).as_ref(), item_id);
+                    snapshot_resume(shared.jellyfin.snapshot(source_id).as_deref(), item_id);
             }
             let auth = client.auth_headers();
             let candidates: Vec<PlaybackCandidate> = plan

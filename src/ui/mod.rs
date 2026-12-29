@@ -12,6 +12,7 @@ pub mod brand;
 pub mod compact;
 pub mod dropdown;
 pub mod empty_state;
+mod episode_list;
 pub mod ghost_button;
 pub mod icons;
 pub mod jellyfin_page;

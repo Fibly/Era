@@ -1,5 +1,8 @@
 ﻿//! Artwork geometry and overlays shared by cards and hero banners.
 
+mod thumbnails;
+pub(crate) use thumbnails::Thumbnails;
+
 use rust_glass::paint::Painter;
 use rust_glass::prelude::*;
 

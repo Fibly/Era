@@ -340,6 +340,7 @@ impl App for EraApp {
         }
         let browsing = self.shared.library_open.load(Ordering::Acquire);
         if !browsing {
+            self.library_ui.release_images(ctx);
             self.video.sync(ctx, &self.shared.video);
         }
 

@@ -9,11 +9,12 @@ use crate::ui::split_button::{Glyph, SplitButton};
 use rust_glass::accessibility::Role;
 use rust_glass::prelude::*;
 use rust_glass::widgets::button::Button;
-use std::collections::{HashMap, HashSet};
+use crate::ui::artwork::Thumbnails;
 use std::sync::Arc;
 
 const CARD_GAP: f32 = 14.0;
 const LABEL_H: f32 = 48.0;
+const EPISODE_HEIGHT: f32 = 106.0;
 const HEADER_H: f32 = 64.0;
 
 /// The thumbnail height for a card of `width`, at 16:9.
@@ -56,67 +57,12 @@ pub enum Action {
     Remove { source: String },
 }
 
-struct CachedThumb {
-    id: ImageId,
-    width: u32,
-    height: u32,
-    last_used: f64,
-}
-
-#[derive(Default)]
-pub struct JellyfinUi {
-    images: HashMap<String, CachedThumb>,
-    failed: HashSet<String>,
-}
-
-impl JellyfinUi {
-    fn thumbnail(&mut self, ctx: &mut Context, path: Option<&str>) -> Option<(ImageId, u32, u32)> {
-        let path = path?;
-        if let Some(thumb) = self.images.get_mut(path) {
-            thumb.last_used = ctx.time;
-            return Some((thumb.id, thumb.width, thumb.height));
-        }
-        if self.failed.contains(path) {
-            return None;
-        }
-        let Ok(decoded) = image::open(path).map(|image| image.to_rgba8()) else {
-            self.failed.insert(path.to_string());
-            return None;
-        };
-        let (width, height) = decoded.dimensions();
-        if width == 0 || height == 0 {
-            self.failed.insert(path.to_string());
-            return None;
-        }
-        let id = ctx.add_image(width, height, decoded.into_raw());
-        self.images.insert(
-            path.to_string(),
-            CachedThumb { id, width, height, last_used: ctx.time },
-        );
-        Some((id, width, height))
-    }
-
-    fn prune(&mut self, ctx: &mut Context) {
-        let stale: Vec<String> = self
-            .images
-            .iter()
-            .filter(|(_, thumb)| ctx.time - thumb.last_used > 20.0)
-            .map(|(path, _)| path.clone())
-            .collect();
-        for path in stale {
-            if let Some(thumb) = self.images.remove(&path) {
-                ctx.remove_image(thumb.id);
-            }
-        }
-    }
-}
-
 pub fn draw(
     ui: &mut Ui,
     rect: Rect,
     shared: &Arc<Shared>,
     view: &View,
-    state: &mut JellyfinUi,
+    state: &mut Thumbnails,
     actions: &mut Vec<Action>,
 ) {
     let source_name = shared
@@ -132,7 +78,7 @@ pub fn draw(
             shared,
             source,
             &source_name,
-            snapshot.as_ref(),
+            snapshot.as_deref(),
             state,
             actions,
         ),
@@ -142,7 +88,7 @@ pub fn draw(
             source,
             library,
             &source_name,
-            snapshot.as_ref(),
+            snapshot.as_deref(),
             state,
             actions,
         ),
@@ -158,7 +104,6 @@ pub fn draw(
             movie_view(ui, rect, shared, source, library, movie, state, actions);
         }
     }
-    state.prune(ui.ctx);
     episode_menu(ui, episode_menu_id(), actions);
 }
 
@@ -283,7 +228,7 @@ fn server_view(
     source: &str,
     source_name: &str,
     snapshot: Option<&JellyfinSnapshot>,
-    state: &mut JellyfinUi,
+    state: &mut Thumbnails,
     actions: &mut Vec<Action>,
 ) {
     // The page carries the source's own name, the same label the sidebar
@@ -382,7 +327,7 @@ fn library_view(
     library_id: &str,
     source_name: &str,
     snapshot: Option<&JellyfinSnapshot>,
-    state: &mut JellyfinUi,
+    state: &mut Thumbnails,
     actions: &mut Vec<Action>,
 ) {
     let library = snapshot.and_then(|snapshot| {
@@ -448,7 +393,7 @@ fn series_view(
     shared: &Arc<Shared>,
     source: &str,
     series_id: &str,
-    state: &mut JellyfinUi,
+    state: &mut Thumbnails,
     actions: &mut Vec<Action>,
 ) {
     let detail = shared.jellyfin.detail(source, series_id);
@@ -757,7 +702,7 @@ fn season_view(
     source: &str,
     series_id: &str,
     season_id: &str,
-    state: &mut JellyfinUi,
+    state: &mut Thumbnails,
     actions: &mut Vec<Action>,
 ) {
     let detail = shared.jellyfin.detail(source, series_id);
@@ -782,10 +727,13 @@ fn season_view(
                 ui.secondary("Loading episodes…");
                 return;
             };
-            for (index, episode) in season.episodes.iter().enumerate() {
-                episode_row(ui, state, episode, index, source, actions);
-                ui.space(6.0);
-            }
+            let scope = ui.make_id(("episodes", source, series_id, season_id));
+            super::episode_list::show(
+                ui, scope, 0, season.episodes.len(), |_| EPISODE_HEIGHT,
+                |ui, index, response| episode_row(
+                    ui, state, &season.episodes[index], index, response, source, actions,
+                ),
+            );
             ui.space(24.0);
         });
     });
@@ -802,7 +750,7 @@ fn movie_view(
     source: &str,
     library_id: &str,
     movie_id: &str,
-    state: &mut JellyfinUi,
+    state: &mut Thumbnails,
     actions: &mut Vec<Action>,
 ) {
     let snapshot = shared.jellyfin.snapshot(source);
@@ -973,21 +921,24 @@ fn play_action(source: &str, item: &JfItem) -> Action {
 /// detail line. Clicking plays the episode.
 fn episode_row(
     ui: &mut Ui,
-    state: &mut JellyfinUi,
+    state: &mut Thumbnails,
     episode: &JfItem,
     index: usize,
+    r: Response,
     source: &str,
     actions: &mut Vec<Action>,
 ) {
     const THUMB_W: f32 = 160.0;
     const ROW_THUMB_H: f32 = 90.0;
-    const ROW_H: f32 = 106.0;
     let width = ui.available_width();
-    let r = ui.allocate_response(vec2(width, ROW_H), Sense::Click);
     if let Some(node) = ui.access(r.id, Role::Button, r.rect) {
         node.label(&episode.name);
     }
     ui.ctx.focusable(r.id);
+    // Keep layout, keyboard focus and screen-reader actions for every row.
+    if !r.secondary_clicked && !r.clicked && !r.rect.intersects(&ui.clip) {
+        return;
+    }
     if r.hovered {
         ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
     }
@@ -1006,7 +957,7 @@ fn episode_row(
     let placeholder = if dark { Color::white(0.07) } else { Color::black(0.06) };
     let accent = ui.ctx.theme.accent;
     let thumb = Rect::from_min_size(
-        r.rect.min + vec2(6.0, (ROW_H - ROW_THUMB_H) * 0.5),
+        r.rect.min + vec2(6.0, (EPISODE_HEIGHT - ROW_THUMB_H) * 0.5),
         vec2(THUMB_W, ROW_THUMB_H),
     );
     let title_style = TextStyle::new(13.0).weight(Weight::Medium);
@@ -1098,13 +1049,16 @@ fn ellipsize_text(text: &str, max_chars: usize) -> String {
 /// One thumbnail card for a Jellyfin item; also used by the library page's
 /// home and continue-watching sections and by the series page's episode
 /// strips. Returns true when clicked.
-pub(crate) fn item_card(ui: &mut Ui, state: &mut JellyfinUi, item: &JfItem, card_w: f32) -> bool {
+pub(crate) fn item_card(ui: &mut Ui, state: &mut Thumbnails, item: &JfItem, card_w: f32) -> bool {
     let thumb_h = thumb_h(card_w);
     let r = ui.allocate_response(vec2(card_w, thumb_h + LABEL_H), Sense::Click);
     if let Some(node) = ui.access(r.id, Role::Button, r.rect) {
         node.label(&item.name);
     }
     ui.ctx.focusable(r.id);
+    if !r.rect.expand(10.0).intersects(&ui.clip) {
+        return strip::clicked(ui, &r);
+    }
     if r.hovered {
         ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
     }
@@ -1194,7 +1148,7 @@ fn card_detail(item: &JfItem) -> String {
 /// true when clicked.
 pub(crate) fn library_card(
     ui: &mut Ui,
-    state: &mut JellyfinUi,
+    state: &mut Thumbnails,
     library: &crate::jellyfin::JfLibrary,
     card_w: f32,
 ) -> bool {
@@ -1204,6 +1158,9 @@ pub(crate) fn library_card(
         node.label(&library.name);
     }
     ui.ctx.focusable(r.id);
+    if !r.rect.expand(10.0).intersects(&ui.clip) {
+        return r.clicked;
+    }
     if r.hovered {
         ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
     }
@@ -1303,7 +1260,7 @@ mod tests {
             ctx.begin_frame(vec2(1200.0, 800.0), 1.0, t as f64 / 60.0, &[]);
             let area = rect(0.0, 0.0, 1200.0, 800.0);
             let layer = ctx.layer(Id::new("jellyfin.test"), Order::Background);
-            let mut state = JellyfinUi::default();
+            let mut state = Thumbnails::default();
             let mut actions = Vec::new();
             {
                 let mut ui = Ui::new(&mut ctx, layer, Id::new("jellyfin.test.ui"), area);
@@ -1315,7 +1272,8 @@ mod tests {
                 items: vec![episode(1, false)],
             };
             assert!(!library_card(&mut ui, &mut state, &library, 260.0));
-                episode_row(&mut ui, &mut state, &episode(2, true), 0, "jf1", &mut actions);
+                let row = ui.allocate_response(vec2(ui.available_width(), EPISODE_HEIGHT), Sense::Click);
+                episode_row(&mut ui, &mut state, &episode(2, true), 0, row, "jf1", &mut actions);
             }
             assert!(actions.is_empty());
             ctx.end_frame();

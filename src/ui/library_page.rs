@@ -11,7 +11,7 @@ use crate::ui::{artwork, dropdown, ellipsize, sheet, strip};
 use rust_glass::accessibility::Role;
 use rust_glass::prelude::*;
 use rust_glass::widgets::button::Button;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 const CARD_GAP: f32 = 14.0;
@@ -21,8 +21,6 @@ const LABEL_H: f32 = 48.0;
 const SIDEBAR_W: f32 = 212.0;
 const MARGIN: f32 = 12.0;
 const HEADER_H: f32 = 64.0;
-/// Uploaded thumbnails unused for this long are dropped from the GPU.
-const IMAGE_KEEP_SECONDS: f64 = 20.0;
 
 /// The thumbnail height for a card of `width`, at 16:9.
 fn thumb_h(card_w: f32) -> f32 {
@@ -89,8 +87,7 @@ pub enum Action {
 /// State that outlives a single frame.
 #[derive(Default)]
 pub struct LibraryUi {
-    images: HashMap<String, CachedThumb>,
-    failed: HashSet<String>,
+    thumbnails: artwork::Thumbnails,
     /// The series context while the "season or movie?" choice is open.
     pick_kind: Option<Option<String>>,
     add: Option<AddSheet>,
@@ -101,15 +98,7 @@ pub struct LibraryUi {
     collapsed: HashSet<String>,
     /// Jellyfin servers whose libraries are folded away in the sidebar tree.
     collapsed_sources: HashSet<String>,
-    jellyfin: crate::ui::jellyfin_page::JellyfinUi,
     source_sheet: crate::ui::source_sheet::SourceSheet,
-}
-
-struct CachedThumb {
-    id: ImageId,
-    width: u32,
-    height: u32,
-    last_used: f64,
 }
 
 /// The folder-pending add sheet. The kind was already chosen up front: a
@@ -122,6 +111,10 @@ pub struct AddSheet {
 }
 
 impl LibraryUi {
+    pub fn release_images(&mut self, ctx: &mut Context) {
+        self.thumbnails.clear(ctx);
+    }
+
     /// Opens the season-or-movie choice for a series context.
     pub fn begin_pick(&mut self, series: Option<String>) {
         self.pick_kind = Some(series);
@@ -225,6 +218,7 @@ pub fn draw(
     state: &mut LibraryUi,
     actions: &mut Vec<Action>,
 ) {
+    state.thumbnails.begin_frame(ctx);
     state.heal(view);
     state.heal_sources(shared);
     let dark = ctx.theme.dark;
@@ -267,18 +261,7 @@ pub fn draw(
     }
     state.source_sheet.draw(ctx, area, shared);
 
-    // Drop thumbnails that have not been drawn for a while.
-    let stale: Vec<String> = state
-        .images
-        .iter()
-        .filter(|(_, thumb)| ctx.time - thumb.last_used > IMAGE_KEEP_SECONDS)
-        .map(|(path, _)| path.clone())
-        .collect();
-    for path in stale {
-        if let Some(thumb) = state.images.remove(&path) {
-            ctx.remove_image(thumb.id);
-        }
-    }
+    state.thumbnails.end_frame(ctx);
 }
 
 /// The settings-style sidebar: fixed destinations, then the local films
@@ -396,7 +379,7 @@ fn sidebar_tree(
                         if expanded
                             && let Some(snapshot) = shared.jellyfin.snapshot(&source.id)
                         {
-                            for library in snapshot.libraries {
+                            for library in &snapshot.libraries {
                                 let selected = matches!(
                                     &state.nav,
                                     Nav::Jellyfin(crate::ui::jellyfin_page::View::Library { source: s, library: l })
@@ -790,7 +773,7 @@ fn season_rows(
     let list = Id::new(("library.seasons", &series.id));
     let state_id = list.with("state");
     let gap_id = |slot: usize| list.with(("gap", slot));
-    let mut entries: Vec<EntryView> = series.entries.clone();
+    let entries = &series.entries;
     let dragged = ui
         .ctx
         .dragged::<SeasonDrag>()
@@ -877,8 +860,9 @@ fn season_rows(
     ui.ctx.set(state_id, reorder);
 
     if ui.ctx.take_drop::<SeasonDrag>(reach).is_some() {
-        let entry = entries.remove(from);
-        entries.insert(target.min(entries.len()), entry);
+        let mut order: Vec<_> = entries.iter().map(|entry| entry.id.clone()).collect();
+        let entry = order.remove(from);
+        order.insert(target.min(order.len()), entry);
         // The row now fills the gap that was open for it.
         for slot in 0..=entries.len() {
             ui.ctx.set(gap_id(slot), Spring::new(0.0));
@@ -886,7 +870,7 @@ fn season_rows(
         ui.ctx.set(state_id, SeasonReorderState::default());
         actions.push(Action::ReorderEntries {
             series: series.id.clone(),
-            order: entries.iter().map(|entry| entry.id.clone()).collect(),
+            order,
         });
     }
 }
@@ -955,7 +939,7 @@ fn content_view(
                 rect,
                 shared,
                 &view,
-                &mut state.jellyfin,
+                &mut state.thumbnails,
                 &mut jactions,
             );
             for action in jactions {
@@ -1186,7 +1170,7 @@ fn jellyfin_sections(
                     for item in chunk {
                         let clicked = crate::ui::jellyfin_page::item_card(
                             ui,
-                            &mut state.jellyfin,
+                            &mut state.thumbnails,
                             item,
                             card_w,
                         );
@@ -1221,7 +1205,7 @@ fn jellyfin_sections(
                     for library in chunk {
                         if crate::ui::jellyfin_page::library_card(
                             ui,
-                            &mut state.jellyfin,
+                            &mut state.thumbnails,
                             library,
                             card_w,
                         ) {
@@ -1319,7 +1303,7 @@ fn series_view(
 
     // Everything is measured and interacted with before any painting, so
     // the painters never overlap the ui borrow.
-    let texture = thumbnail(state, ui.ctx, &series.thumb);
+    let texture = state.thumbnails.thumbnail(ui.ctx, series.thumb.as_deref());
     let title_st = TextStyle::new(28.0).weight(Weight::Bold);
     let title_layout = ui.layout_text(&series.name, &title_st);
     let meta_st = TextStyle::new(12.5).weight(Weight::Medium);
@@ -1625,7 +1609,7 @@ fn avatar_tile(ui: &mut Ui, state: &mut LibraryUi, name: &str, subtitle: Option<
     let layout = ui.layout_text(&initials, &st);
     let image = photo
         .map(|photo| photo.to_string())
-        .and_then(|photo| thumbnail(state, ui.ctx, &Some(photo)));
+        .and_then(|photo| state.thumbnails.thumbnail(ui.ctx, Some(&photo)));
     let name_st = TextStyle::new(10.5);
     let short = ellipsize(ui.ctx, name, &name_st, TILE_W);
     let name_layout = ui.layout_text(&short, &name_st);
@@ -1732,18 +1716,15 @@ fn season_view(
                 ui.secondary(overview);
                 ui.space(12.0);
             }
-            for (position, card) in entry.items.iter().enumerate() {
-                episode_row(
-                    ui,
-                    state,
-                    card,
-                    position,
-                    entry.kind == EntryKind::Season,
-                    shared.library.progress_for(&card.path),
-                    actions,
-                );
-                ui.space(6.0);
-            }
+            let scope = ui.make_id(("episodes", &entry.id));
+            super::episode_list::show(
+                ui, scope, entry.revision, entry.items.len(),
+                |i| episode_height(&entry.items[i]),
+                |ui, position, response| episode_row(
+                    ui, state, &entry.items[position], position, response,
+                    entry.kind == EntryKind::Season, &shared.library, actions,
+                ),
+            );
             ui.space(16.0);
         });
     });
@@ -1919,6 +1900,9 @@ fn show_card(
         node.label(&card.title);
     }
     ui.ctx.focusable(response.id);
+    if !response.clicked && !response.held && !response.released && !response.rect.expand(10.0).intersects(&ui.clip) {
+        return;
+    }
     if response.hovered {
         ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
     }
@@ -1933,7 +1917,7 @@ fn show_card(
     let detail = ellipsize(ui.ctx, &card.detail, &detail_style, card_w);
     let title_layout = ui.layout_text(&title, &title_style);
     let detail_layout = ui.layout_text(&detail, &detail_style);
-    let image = thumbnail(state, ui.ctx, &card.thumb);
+    let image = state.thumbnails.thumbnail(ui.ctx, card.thumb.as_deref());
     let fraction = progress_fraction(progress);
 
     let dark = ui.surface.darkness() > 0.5;
@@ -1974,6 +1958,9 @@ fn show_series_card(ui: &mut Ui, state: &mut LibraryUi, series: &SeriesView, car
         node.label(&series.name);
     }
     ui.ctx.focusable(response.id);
+    if !response.clicked && !response.rect.expand(10.0).intersects(&ui.clip) {
+        return;
+    }
     if response.hovered {
         ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
     }
@@ -1989,7 +1976,7 @@ fn show_series_card(ui: &mut Ui, state: &mut LibraryUi, series: &SeriesView, car
     let detail = ellipsize(ui.ctx, &caption, &detail_style, card_w);
     let title_layout = ui.layout_text(&title, &title_style);
     let detail_layout = ui.layout_text(&detail, &detail_style);
-    let image = thumbnail(state, ui.ctx, &series.thumb);
+    let image = state.thumbnails.thumbnail(ui.ctx, series.thumb.as_deref());
 
     let dark = ui.surface.darkness() > 0.5;
     let placeholder = if dark { Color::white(0.07) } else { Color::black(0.06) };
@@ -2020,30 +2007,38 @@ fn show_series_card(ui: &mut Ui, state: &mut LibraryUi, series: &SeriesView, car
     }
 }
 
+fn episode_height(card: &ItemCard) -> f32 {
+    if card.overview.as_deref().is_some_and(|s| !s.trim().is_empty()) { 128.0 } else { 106.0 }
+}
+
 /// One row in a season: small thumbnail with its progress bar, the episode
 /// number and title, the detail line and an optional overview. Clicking plays
 /// the file.
+#[allow(clippy::too_many_arguments)]
 fn episode_row(
     ui: &mut Ui,
     state: &mut LibraryUi,
     card: &ItemCard,
     position: usize,
+    response: Response,
     numbered: bool,
-    progress: Option<crate::media_library::Progress>,
+    library: &crate::media_library::LibraryStore,
     actions: &mut Vec<Action>,
 ) {
     const THUMB_W: f32 = 160.0;
     const ROW_THUMB_H: f32 = 90.0;
-    const BASE_H: f32 = 106.0;
-    const OVERVIEW_H: f32 = 128.0;
     let overview = card.overview.as_deref().map(str::trim).filter(|overview| !overview.is_empty());
-    let row_h = if overview.is_some() { OVERVIEW_H } else { BASE_H };
+    let row_h = episode_height(card);
     let width = ui.available_width();
-    let response = ui.allocate_response(vec2(width, row_h), Sense::Click);
     if let Some(node) = ui.access(response.id, Role::Button, response.rect) {
         node.label(&card.title);
     }
     ui.ctx.focusable(response.id);
+    // Keep layout, keyboard focus and screen-reader actions for every row.
+    if !response.clicked && !response.rect.intersects(&ui.clip) {
+        return;
+    }
+    let progress = library.progress_for(&card.path);
     if response.hovered {
         ui.ctx.cursor = rust_glass::context::Cursor::Pointer;
     }
@@ -2067,7 +2062,7 @@ fn episode_row(
     let title_layout = ui.layout_text(&title, &title_style);
     let detail_layout = ui.layout_text(&detail, &detail_style);
     let overview_layout = overview_short.as_deref().map(|overview| ui.layout_text(overview, &detail_style));
-    let image = thumbnail(state, ui.ctx, &card.thumb);
+    let image = state.thumbnails.thumbnail(ui.ctx, card.thumb.as_deref());
 
     let dark = ui.surface.darkness() > 0.5;
     // Apple-style alternating rows.
@@ -2142,31 +2137,6 @@ fn counts_text(series: &SeriesView) -> String {
         parts.push(format!("{} episodes", series.episodes));
     }
     parts.join(" \u{b7} ")
-}
-
-/// The uploaded texture for a card's cached thumbnail, loading the PNG once.
-/// Returns the texture and its pixel size, for aspect-correct cropping.
-fn thumbnail(state: &mut LibraryUi, ctx: &mut Context, path: &Option<String>) -> Option<(ImageId, u32, u32)> {
-    let path = path.as_ref()?;
-    if let Some(thumb) = state.images.get_mut(path) {
-        thumb.last_used = ctx.time;
-        return Some((thumb.id, thumb.width, thumb.height));
-    }
-    if state.failed.contains(path) {
-        return None;
-    }
-    let decoded = image::open(path).ok()?.to_rgba8();
-    let (width, height) = decoded.dimensions();
-    if width == 0 || height == 0 {
-        state.failed.insert(path.clone());
-        return None;
-    }
-    let id = ctx.add_image(width, height, decoded.into_raw());
-    state.images.insert(
-        path.clone(),
-        CachedThumb { id, width, height, last_used: ctx.time },
-    );
-    Some((id, width, height))
 }
 
 /// The first step of adding: choose whether the new content is a season
@@ -2346,6 +2316,59 @@ fn add_sheet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Run with --release and --nocapture"]
+    fn measure_episode_scroll() {
+        use rust_glass::input::Event;
+        use std::time::Instant;
+        let shared = Arc::new(Shared::new(None));
+        let mut ui = LibraryUi {
+            nav: Nav::Season { series: "show".into(), entry: "season".into() },
+            ..Default::default()
+        };
+        let cards = (0..10_000).map(|i| ItemCard {
+            path: format!("videos/movie-{i}.mp4"),
+            title: format!("Episode {i}"),
+            detail: "45 minutes · 1080p".into(),
+            overview: (i % 2 == 1).then(|| format!("A description of episode {i}.")),
+            episode_number: None,
+            thumb: None,
+        }).collect();
+        let view = LibraryView {
+            series: vec![SeriesView {
+                id: "show".into(),
+                name: "Example".into(),
+                entries: vec![EntryView {
+                    id: "season".into(),
+                    name: "Episodes".into(),
+                    kind: EntryKind::Season,
+                    items: cards,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let mut ctx = Context::new();
+        let mut actions = Vec::new();
+        let mut times = Vec::new();
+        for i in 0..60 {
+            let events = [Event::PointerMoved(vec2(800.0, 330.0)), Event::Scroll(vec2(0.0, -93.0))];
+            let start = Instant::now();
+            ctx.begin_frame(vec2(1280.0, 800.0), 1.0, i as f64 / 60.0, &events);
+            let area = ctx.screen;
+            draw(&mut ctx, area, &shared, &view, &[], &mut ui, &mut actions);
+            ctx.end_frame();
+            if i >= 10 {
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+            assert!(actions.is_empty());
+            assert!(matches!(ui.nav, Nav::Season { .. }));
+        }
+        times.sort_by(f64::total_cmp);
+        eprintln!("10,000 episodes, UI median {:.4} ms, p95 {:.4} ms", times[24], times[47]);
+        crate::player::shutdown(&shared);
+    }
 
     #[test]
     fn sheets_render_without_actions() {

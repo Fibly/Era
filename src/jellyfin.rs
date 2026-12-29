@@ -14,8 +14,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CLIENT_NAME: &str = "Era";
 const TICKS_PER_SECOND: f64 = 10_000_000.0;
@@ -886,7 +886,7 @@ pub struct JfSeriesDetail {
 #[derive(Clone, Debug)]
 pub enum DetailState {
     Loading,
-    Ready(JfSeriesDetail),
+    Ready(Arc<JfSeriesDetail>),
     Failed(String),
 }
 
@@ -920,7 +920,7 @@ fn map_item(item: &ApiItem) -> JfItem {
 
 enum CatalogJob {
     Refresh { source: Source },
-    FetchSeries { source: Source, series_id: String },
+    FetchSeries { source_id: String, series_id: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -964,9 +964,9 @@ struct Inner {
 
 #[derive(Default)]
 struct State {
-    snapshots: HashMap<String, JellyfinSnapshot>,
+    snapshots: HashMap<String, Arc<JellyfinSnapshot>>,
     details: HashMap<String, DetailState>,
-    detail_requested: HashSet<String>,
+    detail_failed: HashMap<String, Instant>,
     images_requested: HashSet<String>,
 }
 
@@ -997,7 +997,7 @@ impl JellyfinStore {
             if source.is_jellyfin()
                 && let Some(snapshot) = load_snapshot(data_dir.as_deref(), &source.id)
             {
-                snapshots.insert(source.id.clone(), snapshot);
+                snapshots.insert(source.id.clone(), Arc::new(snapshot));
             }
         }
         if let Ok(mut state) = inner.state.lock() {
@@ -1005,21 +1005,21 @@ impl JellyfinStore {
         }
 
         {
-            let inner = inner.clone();
+            let inner = Arc::downgrade(&inner);
             std::thread::Builder::new()
                 .name("era-jellyfin-catalog".into())
                 .spawn(move || catalog_worker(inner, catalog_rx))
                 .ok();
         }
         {
-            let inner = inner.clone();
+            let inner = Arc::downgrade(&inner);
             std::thread::Builder::new()
                 .name("era-jellyfin-images".into())
                 .spawn(move || image_worker(inner, image_rx))
                 .ok();
         }
         {
-            let inner = inner.clone();
+            let inner = Arc::downgrade(&inner);
             std::thread::Builder::new()
                 .name("era-jellyfin-progress".into())
                 .spawn(move || progress_worker(inner, progress_rx))
@@ -1058,11 +1058,12 @@ impl JellyfinStore {
             let snapshot = state
                 .snapshots
                 .entry(source.id.clone())
-                .or_insert_with(|| JellyfinSnapshot {
+                .or_insert_with(|| Arc::new(JellyfinSnapshot {
                     source_id: source.id.clone(),
                     server_name: server_name.clone(),
                     ..Default::default()
-                });
+                }));
+            let snapshot = Arc::make_mut(snapshot);
             if snapshot.server_name.is_empty() {
                 snapshot.server_name = server_name;
             }
@@ -1072,7 +1073,7 @@ impl JellyfinStore {
         let _ = self.inner.catalog_tx.send(CatalogJob::Refresh { source: source.clone() });
     }
 
-    pub fn snapshot(&self, source_id: &str) -> Option<JellyfinSnapshot> {
+    pub fn snapshot(&self, source_id: &str) -> Option<Arc<JellyfinSnapshot>> {
         self.inner
             .state
             .lock()
@@ -1090,7 +1091,7 @@ impl JellyfinStore {
         if let Ok(mut state) = self.inner.state.lock() {
             state.snapshots.remove(source_id);
             state.details.retain(|key, _| !key.starts_with(&prefix));
-            state.detail_requested.retain(|key| !key.starts_with(&prefix));
+            state.detail_failed.retain(|key, _| !key.starts_with(&prefix));
             state.images_requested.retain(|key| !key.starts_with(&prefix));
         }
         if let Some(dir) = source_dir(self.inner.data_dir.as_deref(), source_id) {
@@ -1101,38 +1102,26 @@ impl JellyfinStore {
 
     pub fn request_detail(&self, source_id: &str, series_id: &str) {
         let key = detail_key(source_id, series_id);
-        let cached = load_detail(self.inner.data_dir.as_deref(), source_id, series_id);
         {
             let Ok(mut state) = self.inner.state.lock() else { return };
+            // Called by the page on every draw. Never re-read cache files,
+            // retry a failed server every frame, or queue a duplicate fetch.
             match state.details.get(&key) {
-                Some(DetailState::Ready(_)) | Some(DetailState::Loading) => return,
-                Some(DetailState::Failed(_)) | None => {}
+                Some(DetailState::Ready(_) | DetailState::Loading) => return,
+                Some(DetailState::Failed(_)) if state.detail_failed.get(&key)
+                    .is_some_and(|when| when.elapsed() < Duration::from_secs(30)) => return,
+                _ => {}
             }
-            state.details.remove(&key);
-            state.detail_requested.remove(&key);
-            if !state.detail_requested.insert(key.clone()) {
-                return;
-            }
-            // Prefer a cached detail right away while the network refresh runs.
-            if let Some(detail) = cached {
-                state.details.insert(key.clone(), DetailState::Ready(detail));
-            } else {
-                state.details.insert(key, DetailState::Loading);
-            }
+            state.detail_failed.remove(&key);
+            state.details.insert(key.clone(), DetailState::Loading);
         }
         self.bump();
-        let Some(source) = self
-            .inner
-            .sources
-            .get(source_id)
-            .filter(|source| source.is_jellyfin())
-        else {
-            return;
-        };
-        let _ = self.inner.catalog_tx.send(CatalogJob::FetchSeries {
-            source,
+        if self.inner.catalog_tx.send(CatalogJob::FetchSeries {
+            source_id: source_id.to_string(),
             series_id: series_id.to_string(),
-        });
+        }).is_err() {
+            set_detail_failure(&self.inner, &key, "Catalog worker is unavailable".into());
+        }
     }
 
     /// The ordered queue for an item: every episode of its series (or just
@@ -1368,13 +1357,14 @@ impl JellyfinStore {
         position: Option<f64>,
         played: Option<bool>,
     ) {
-        let mut snapshot_saved: Option<JellyfinSnapshot> = None;
-        let mut details_saved: Vec<JfSeriesDetail> = Vec::new();
+        let mut snapshot_saved = None;
+        let mut details_saved = Vec::new();
         if let Ok(mut state) = self.inner.state.lock() {
             if let Some(snapshot) = state.snapshots.get_mut(source_id) {
                 let mut changed = false;
-                for item in snapshot.resume.iter_mut().chain(
-                    snapshot
+                let data = Arc::make_mut(snapshot);
+                for item in data.resume.iter_mut().chain(
+                    data
                         .libraries
                         .iter_mut()
                         .flat_map(|library| library.items.iter_mut()),
@@ -1399,9 +1389,9 @@ impl JellyfinStore {
                     }
                 }
                 if played == Some(true) {
-                    let before = snapshot.resume.len();
-                    snapshot.resume.retain(|item| item.id != item_id);
-                    changed |= snapshot.resume.len() != before;
+                    let before = data.resume.len();
+                    data.resume.retain(|item| item.id != item_id);
+                    changed |= data.resume.len() != before;
                 }
                 if changed {
                     snapshot_saved = Some(snapshot.clone());
@@ -1412,9 +1402,11 @@ impl JellyfinStore {
                 if !key.starts_with(&prefix) {
                     continue;
                 }
-                if let DetailState::Ready(detail) = detail_state {
+                if let DetailState::Ready(detail) = detail_state
+                    && detail.seasons.iter().any(|s| s.episodes.iter().any(|item| item.id == item_id))
+                {
                     let mut changed = false;
-                    for season in &mut detail.seasons {
+                    for season in &mut Arc::make_mut(detail).seasons {
                         for episode in &mut season.episodes {
                             if episode.id != item_id {
                                 continue;
@@ -1493,7 +1485,7 @@ impl Inner {
         }
     }
 
-    fn set_snapshot(&self, source_id: &str, snapshot: JellyfinSnapshot) {
+    fn set_snapshot(&self, source_id: &str, snapshot: Arc<JellyfinSnapshot>) {
         if let Ok(mut state) = self.state.lock() {
             state.snapshots.insert(source_id.to_string(), snapshot);
         }
@@ -1506,11 +1498,11 @@ impl Inner {
             let snapshot = state
                 .snapshots
                 .entry(source_id.to_string())
-                .or_insert_with(|| JellyfinSnapshot {
+                .or_insert_with(|| Arc::new(JellyfinSnapshot {
                     source_id: source_id.to_string(),
                     ..Default::default()
-                });
-            snapshot.status = status;
+                }));
+            Arc::make_mut(snapshot).status = status;
         }
         self.version.fetch_add(1, Ordering::Release);
         self.wake();
@@ -1521,6 +1513,7 @@ impl Inner {
         let mut detail_changed: Option<String> = None;
         if let Ok(mut state) = self.state.lock() {
             if let Some(snapshot) = state.snapshots.get_mut(source_id) {
+                let snapshot = Arc::make_mut(snapshot);
                 for item in snapshot.resume.iter_mut().chain(
                     snapshot
                         .libraries
@@ -1533,13 +1526,16 @@ impl Inner {
                     }
                 }
             }
+            let prefix = format!("{source_id}:");
             for (key, detail) in state.details.iter_mut() {
-                if !key.starts_with(source_id) {
+                if !key.starts_with(&prefix) {
                     continue;
                 }
-                if let DetailState::Ready(detail) = detail {
+                if let DetailState::Ready(detail) = detail
+                    && detail.seasons.iter().any(|s| s.id == item_id || s.episodes.iter().any(|item| item.id == item_id))
+                {
                     let mut changed = false;
-                    for season in &mut detail.seasons {
+                    for season in &mut Arc::make_mut(detail).seasons {
                         if season.id == item_id && season.image_path.as_deref() != Some(path) {
                             season.image_path = Some(path.to_string());
                             changed = true;
@@ -1578,11 +1574,14 @@ impl Inner {
     }
 }
 
-fn catalog_worker(inner: Arc<Inner>, receiver: mpsc::Receiver<CatalogJob>) {
+// Idle workers must not keep their own channel senders (or a catalog)
+// alive after the last store is dropped.
+fn catalog_worker(store: Weak<Inner>, receiver: mpsc::Receiver<CatalogJob>) {
     while let Ok(job) = receiver.recv() {
+        let Some(inner) = store.upgrade() else { break };
         match job {
             CatalogJob::Refresh { source } => refresh_catalog(&inner, &source),
-            CatalogJob::FetchSeries { source, series_id } => fetch_series(&inner, &source, &series_id),
+            CatalogJob::FetchSeries { source_id, series_id } => fetch_series(&inner, &source_id, &series_id),
         }
     }
 }
@@ -1616,6 +1615,7 @@ fn refresh_catalog(inner: &Arc<Inner>, source: &Source) {
                 inner.sources.set_jellyfin_server_name(&source.id, &snapshot.server_name);
             }
             save_snapshot(inner.data_dir.as_deref(), &snapshot);
+            let snapshot = Arc::new(snapshot);
             inner.set_snapshot(&source.id, snapshot.clone());
             let store = JellyfinStore { inner: inner.clone() };
             store.request_images_for_snapshot(&source.id, &snapshot);
@@ -1631,13 +1631,30 @@ fn refresh_catalog(inner: &Arc<Inner>, source: &Source) {
     }
 }
 
-fn fetch_series(inner: &Arc<Inner>, source: &Source, series_id: &str) {
-    let Some(jellyfin) = source.jellyfin() else { return };
-    let key = detail_key(&source.id, series_id);
+fn fetch_series(inner: &Arc<Inner>, source_id: &str, series_id: &str) {
+    let key = detail_key(source_id, series_id);
+    let cached = load_detail(inner.data_dir.as_deref(), source_id, series_id);
+    {
+        let Ok(mut state) = inner.state.lock() else { return };
+        if !matches!(state.details.get(&key), Some(DetailState::Loading)) {
+            return; // The source was removed while the read was in flight.
+        }
+        if let Some(cached) = cached {
+            state.details.insert(key.clone(), DetailState::Ready(Arc::new(cached)));
+            drop(state);
+            inner.version.fetch_add(1, Ordering::Release);
+            inner.wake();
+        }
+    }
+    let source = inner.sources.get(source_id);
+    let Some(jellyfin) = source.as_ref().and_then(Source::jellyfin) else {
+        set_detail_failure(inner, &key, "Jellyfin source is unavailable".into());
+        return;
+    };
     let client = match JellyfinClient::from_source(jellyfin) {
         Ok(client) => client,
         Err(error) => {
-            set_detail_failure(inner, &source.id, series_id, &key, error.to_string());
+            set_detail_failure(inner, &key, error.to_string());
             return;
         }
     };
@@ -1669,39 +1686,38 @@ fn fetch_series(inner: &Arc<Inner>, source: &Source, series_id: &str) {
                     }
                 }
             }
-            save_detail(inner.data_dir.as_deref(), &source.id, &detail);
+            let detail = Arc::new(detail);
             if let Ok(mut state) = inner.state.lock() {
-                state.details.insert(key, DetailState::Ready(detail.clone()));
+                let Some(slot) = state.details.get_mut(&key) else { return };
+                *slot = DetailState::Ready(detail.clone());
             }
+            save_detail(inner.data_dir.as_deref(), source_id, &detail);
             inner.version.fetch_add(1, Ordering::Release);
             inner.wake();
             let store = JellyfinStore { inner: inner.clone() };
-            store.request_images_for_detail(&source.id, &detail);
+            store.request_images_for_detail(source_id, &detail);
         }
         Err(error) => {
-            set_detail_failure(inner, &source.id, series_id, &key, error.to_string());
+            set_detail_failure(inner, &key, error.to_string());
         }
     }
 }
 
-fn set_detail_failure(inner: &Arc<Inner>, source_id: &str, series_id: &str, key: &str, message: String) {
-    if let Ok(mut state) = inner.state.lock() {
-        let keep_cached = matches!(state.details.get(key), Some(DetailState::Ready(_)));
-        if !keep_cached {
-            state.details.insert(key.to_string(), DetailState::Failed(message));
-        }
-    }
-    if let Some(detail) = load_detail(inner.data_dir.as_deref(), source_id, series_id)
-        && let Ok(mut state) = inner.state.lock()
+fn set_detail_failure(inner: &Arc<Inner>, key: &str, message: String) {
+    if let Ok(mut state) = inner.state.lock()
+        && matches!(state.details.get(key), Some(DetailState::Loading))
     {
-        state.details.insert(key.to_string(), DetailState::Ready(detail));
+        state.details.insert(key.to_string(), DetailState::Failed(message));
+        state.detail_failed.insert(key.to_string(), Instant::now());
+        inner.version.fetch_add(1, Ordering::Release);
+        drop(state);
+        inner.wake();
     }
-    inner.version.fetch_add(1, Ordering::Release);
-    inner.wake();
 }
 
-fn image_worker(inner: Arc<Inner>, receiver: mpsc::Receiver<ImageJob>) {
+fn image_worker(store: Weak<Inner>, receiver: mpsc::Receiver<ImageJob>) {
     while let Ok(job) = receiver.recv() {
+        let Some(inner) = store.upgrade() else { break };
         let Some(source) = inner.sources.get(&job.source_id) else { continue };
         let Some(jellyfin) = source.jellyfin() else { continue };
         let Some(data_dir) = inner.data_dir.as_deref() else { continue };
@@ -1735,7 +1751,7 @@ fn image_worker(inner: Arc<Inner>, receiver: mpsc::Receiver<ImageJob>) {
     }
 }
 
-fn progress_worker(inner: Arc<Inner>, receiver: mpsc::Receiver<ProgressJob>) {
+fn progress_worker(store: Weak<Inner>, receiver: mpsc::Receiver<ProgressJob>) {
     while let Ok(job) = receiver.recv() {
         let Ok(client) = JellyfinClient::from_source(&job.source) else { continue };
         let ticks = (job.position_seconds.max(0.0) * TICKS_PER_SECOND).round() as i64;
@@ -1768,6 +1784,7 @@ fn progress_worker(inner: Arc<Inner>, receiver: mpsc::Receiver<ProgressJob>) {
         };
         if let Err(error) = result
             && error.is_unauthorized()
+            && let Some(inner) = store.upgrade()
         {
             inner.set_status(&job.source_id, JellyfinStatus::NeedsAuth);
         }
@@ -1829,12 +1846,8 @@ fn save_snapshot(data_dir: Option<&Path>, snapshot: &JellyfinSnapshot) {
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let mut persisted = snapshot.clone();
-    match persisted.status {
-        JellyfinStatus::Loading | JellyfinStatus::Offline => persisted.status = JellyfinStatus::Offline,
-        _ => {}
-    }
-    let Ok(text) = serde_json::to_string_pretty(&persisted) else { return };
+    // load_snapshot always resets status to Offline.
+    let Ok(text) = serde_json::to_vec_pretty(snapshot) else { return };
     let path = dir.join("catalog.json");
     let temp = dir.join("catalog.json.tmp");
     if std::fs::write(&temp, text).is_ok() {
@@ -1945,6 +1958,109 @@ mod tests {
         }
     }
 
+    /// One read of each cached view as used by the series page. No
+    /// network, disk, painting or server credentials are involved.
+    #[test]
+    #[ignore = "Run with --release and --nocapture"]
+    fn measure_browsing_snapshot() {
+        let store = JellyfinStore::new(None, SourcesStore::load(None));
+        let mut state = store.inner.state.lock().unwrap();
+        let items = (1..=10_000).map(|i| episode_item(&format!("e{i}"), i)).collect();
+        state.snapshots.insert("jf1".into(), JellyfinSnapshot {
+            libraries: vec![JfLibrary { items, ..Default::default() }],
+            ..Default::default()
+        }.into());
+        state.details.insert(detail_key("jf1", "s1"), DetailState::Ready(JfSeriesDetail {
+            series_id: "s1".into(),
+            seasons: vec![JfSeason {
+                episodes: (1..=1_000).map(|i| episode_item(&format!("e{i}"), i)).collect(),
+                ..Default::default()
+            }],
+        }.into()));
+        drop(state);
+        let mut times = Vec::new();
+        for i in 0..60 {
+            let start = std::time::Instant::now();
+            let catalog = store.snapshot("jf1").unwrap();
+            let Some(DetailState::Ready(series)) = store.detail("jf1", "s1") else {
+                panic!("missing cached episodes");
+            };
+            assert_eq!(catalog.libraries[0].items[9999].id, "e10000");
+            assert_eq!(series.seasons[0].episodes[999].id, "e1000");
+            drop((catalog, series));
+            if i >= 10 {
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        eprintln!("Catalog + detail snapshot median {:.6} ms, p95 {:.6} ms", times[24], times[47]);
+    }
+
+    #[test]
+    fn snapshots_share_storage_and_keep_their_contents_when_the_store_changes() {
+        let store = JellyfinStore::new(None, SourcesStore::load(None));
+        let item = episode_item("e1", 1);
+        store.inner.set_snapshot("jf", Arc::new(JellyfinSnapshot {
+            resume: vec![item.clone()],
+            libraries: vec![JfLibrary { items: vec![item.clone()], ..Default::default() }],
+            ..Default::default()
+        }));
+        store.inner.state.lock().unwrap().details.insert(detail_key("jf", "s1"),
+            DetailState::Ready(Arc::new(JfSeriesDetail {
+                series_id: "s1".into(),
+                seasons: vec![JfSeason { episodes: vec![item], ..Default::default() }],
+            })));
+        let snapshot = || store.snapshot("jf").unwrap();
+        let episodes = || match store.detail("jf", "s1").unwrap() {
+            DetailState::Ready(data) => data,
+            _ => panic!("expected cached detail"),
+        };
+        let old = snapshot();
+        let series = episodes();
+        assert!(Arc::ptr_eq(&old, &snapshot()));
+        assert!(Arc::ptr_eq(&series, &episodes()));
+        store.inner.set_image("jf", "e1", "new.png");
+        store.mark_played("jf", "e1");
+        assert_eq!(old.resume.len(), 1);
+        assert!(old.resume[0].image_path.is_none());
+        assert!(!series.seasons[0].episodes[0].user_data.played);
+        assert!(snapshot().resume.is_empty());
+        assert!(snapshot().libraries[0].items[0].user_data.played);
+        assert_eq!(episodes().seasons[0].episodes[0].image_path.as_deref(), Some("new.png"));
+        assert!(episodes().seasons[0].episodes[0].user_data.played);
+        store.forget("jf");
+        assert!(store.detail("jf", "s1").is_none());
+        assert!(store.snapshot("jf").is_none());
+    }
+
+    #[test]
+    fn offline_detail_loads_once_and_failures_are_throttled() {
+        let dir = std::env::temp_dir().join(format!("era-jf-detail-{}", std::process::id()));
+        let store = JellyfinStore::new(Some(dir.clone()), SourcesStore::load(None));
+        save_detail(Some(&dir), "jf", &JfSeriesDetail { series_id: "cached".into(), seasons: vec![] });
+        store.request_detail("jf", "cached");
+        store.request_detail("jf", "missing");
+        let start = Instant::now();
+        while !matches!(store.detail("jf", "missing"), Some(DetailState::Failed(_))) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(store.detail("jf", "cached"), Some(DetailState::Ready(_))));
+        let version = store.inner.version.load(Ordering::Acquire);
+        for _ in 0..100 {
+            store.request_detail("jf", "cached");
+            store.request_detail("jf", "missing");
+        }
+        assert_eq!(store.inner.version.load(Ordering::Acquire), version);
+        let weak = Arc::downgrade(&store.inner);
+        drop(store);
+        while weak.upgrade().is_some() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn queue_falls_back_to_the_cached_series_detail() {
         let store = JellyfinStore::new(None, SourcesStore::load(None));
@@ -1961,7 +2077,7 @@ mod tests {
                         episodes: vec![episode_item("e1", 1), episode_item("e2", 2)],
                         ..Default::default()
                     }],
-                }),
+                }.into()),
             );
         }
         // The source does not exist, so the live fetch is skipped and the
