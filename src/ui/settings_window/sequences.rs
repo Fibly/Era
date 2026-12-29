@@ -31,14 +31,13 @@ impl Sequences {
         let shared = shared.clone();
         std::thread::spawn(move || {
             let selected = profile.or_else(|| {
-                rfd::FileDialog::new()
+                let dialog = rfd::FileDialog::new()
                     .set_title("Choose an OpenColorIO config")
-                    .add_filter("OpenColorIO", &["ocio"])
-                    .pick_file()
-                    .map(|path| Profile {
-                        path,
-                        ..Default::default()
-                    })
+                    .add_filter("OpenColorIO", &["ocio"]);
+                crate::dialogs::pick_file(dialog).map(|path| Profile {
+                    path,
+                    ..Default::default()
+                })
             });
             let result = selected.map(|mut profile| {
                 let menu = profile.menu()?;

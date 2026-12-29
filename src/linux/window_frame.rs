@@ -1,5 +1,5 @@
-//! Linux window operations run on the winit event thread. The host owns
-//! the strong reference, so the player cannot keep the window alive on exit.
+//! Linux window operations run on the winit event thread. Only hold a
+//! strong reference for the duration of an operation or a native dialog.
 use crate::state::Shared;
 use rust_glass::{
     Context,
@@ -25,7 +25,7 @@ pub fn attach(window: &Arc<Window>) {
     let _ = WINDOW.set(Arc::downgrade(window));
 }
 
-fn window() -> Option<Arc<Window>> {
+pub(crate) fn window() -> Option<Arc<Window>> {
     WINDOW.get()?.upgrade()
 }
 

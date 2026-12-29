@@ -5,6 +5,7 @@ mod app;
 mod audio_meter;
 #[cfg_attr(target_os = "linux", path = "linux/defaults.rs")]
 mod defaults;
+mod dialogs;
 mod formats;
 #[cfg_attr(target_os = "linux", path = "linux/instance.rs")]
 mod instance;

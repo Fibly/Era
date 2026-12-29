@@ -26,10 +26,11 @@ Use a Vulkan driver for your GPU, an ALSA output (including PipeWire's ALSA
 plugin), and a desktop portal backend with a file chooser. On Wayland the
 compositor controls focus, stacking and placement. Era hides the pin button
 there. Floating windows request an initial fit. Interactive resize follows
-the desktop's rules while the picture keeps its proportions. On Wayland,
-Era prefers mailbox presentation when supported. This keeps the latest
-frame synchronized with the compositor and avoids stalls when the driver
-and compositor use different clocks.
+the desktop's rules while the picture keeps its proportions. File and folder
+pickers use Era as their parent so they can appear above a floating player.
+On Wayland, Era prefers mailbox presentation when supported. This keeps
+the latest frame synchronized with the compositor and avoids stalls when
+the driver and compositor use different clocks.
 
 A cold start holds the playback clock through the first visible redraw.
 If the audio device fails to open or takes over two seconds to start,
@@ -118,10 +119,11 @@ or upload is needed.
 
 The Arch workflow runs on pull requests and can also run manually. In its
 disposable container it installs and removes the package. Run
-`packaging/arch/smoke` with Xvfb and xdotool, or `packaging/arch/smoke-wayland`
-with Weston, to repeat the installed-player checks. Both use a temporary
-home and synthetic video. The Wayland test checks the application ID and
-buffer submissions to catch stalls. Test sound, desktop file selection,
+`packaging/arch/smoke` with Xvfb, xdotool, xorg-xprop and xdg-desktop-portal-gtk,
+or `packaging/arch/smoke-wayland` with Weston, to repeat the installed-player
+checks. Both use a temporary home and synthetic video. The X11 test checks
+that the portal attaches its file picker to Era. The Wayland test checks
+the application ID and buffer submissions to catch stalls. Test sound, desktop file selection,
 fullscreen, track switching, seeking, streaming and keyring persistence on
 real Wayland and X11 desktops before announcing support.
 

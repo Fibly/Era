@@ -81,11 +81,10 @@ impl AppIcon {
         self.pending = Some(rx);
         let shared = shared.clone();
         std::thread::spawn(move || {
-            let result = rfd::FileDialog::new()
+            let dialog = rfd::FileDialog::new()
                 .set_title("Choose an Era icon")
-                .add_filter("Icons and images", &["ico", "png", "jpg", "jpeg", "webp"])
-                .pick_file()
-                .map(|source| prepare(&source, &path));
+                .add_filter("Icons and images", &["ico", "png", "jpg", "jpeg", "webp"]);
+            let result = crate::dialogs::pick_file(dialog).map(|source| prepare(&source, &path));
             let _ = tx.send(result);
             shared.wake();
         });

@@ -4,8 +4,12 @@ set -euo pipefail
 if [[ ${1:-} != --in-session ]]; then
     root=$(mktemp -d)
     trap 'rm -rf "$root"' EXIT
-    unset WAYLAND_DISPLAY XDG_DATA_HOME XDG_CONFIG_HOME XDG_CACHE_HOME
+    unset WAYLAND_DISPLAY XDG_DATA_HOME XDG_CACHE_HOME XDG_STATE_HOME
     export HOME="$root" XDG_RUNTIME_DIR="$root" XDG_SESSION_TYPE=x11
+    export XDG_CONFIG_HOME="$root/config" XDG_CURRENT_DESKTOP=era-test
+    export GDK_BACKEND=x11 GSETTINGS_BACKEND=memory GTK_USE_PORTAL=0
+    mkdir -p "$XDG_CONFIG_HOME/xdg-desktop-portal"
+    printf '[preferred]\ndefault=gtk\n' > "$XDG_CONFIG_HOME/xdg-desktop-portal/portals.conf"
     echo 'pcm.!default { type null }' > "$HOME/.asoundrc"
     ffmpeg -nostdin -loglevel error -f lavfi -i testsrc2=size=320x180:rate=24 \
         -f lavfi -i sine=frequency=440 -t 6 -c:v mpeg4 -c:a aac "$HOME/Test Video.mp4"
@@ -21,6 +25,26 @@ timeout 10 moonshift-era 'Test Video.mp4'
 xdotool windowfocus "$window"
 xdotool key space
 sleep 1
+# Without a parent, tiling compositors may put the picker behind Era.
+# Exercise the portal and check the native relationship under Xvfb.
+xdotool mousemove --window "$window" 28 15
+sleep 0.2
+xdotool click 1
+picker=$(timeout 15 xdotool search --sync --onlyvisible --name '^Open media$' | head -1)
+parent=$(xprop -id "$picker" WM_TRANSIENT_FOR)
+printf -v expected '0x%x' "$window"
+if [[ ${parent##* } != "$expected" ]]; then
+    echo "Expected picker parent $expected, got $parent" >&2
+    exit 1
+fi
+xdotool windowfocus --sync "$picker" key Escape
+for i in {1..50}; do
+    if ! xdotool search --onlyvisible --name '^Open media$' >/dev/null; then break; fi
+    if (( i == 50 )); then echo 'File picker did not close' >&2; exit 1; fi
+    sleep 0.1
+done
+echo 'File picker attached to Era and closed successfully'
+xdotool windowfocus "$window"
 width=$(xdotool getwindowgeometry --shell "$window" | sed -n 's/^WIDTH=//p')
 xdotool mousemove --window "$window" "$((width-20))" 15 click 1
 wait "$pid"

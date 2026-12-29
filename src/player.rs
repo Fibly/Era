@@ -897,7 +897,7 @@ pub fn media_file_dialog(title: &str) -> rfd::FileDialog {
 /// own thread so the UI keeps drawing.
 pub fn pick_media(shared: Arc<Shared>) {
     std::thread::spawn(move || {
-        if let Some(path) = media_file_dialog("Open media").pick_file() {
+        if let Some(path) = crate::dialogs::pick_file(media_file_dialog("Open media")) {
             let _ = open_source(&shared, &path.to_string_lossy());
         }
     });

@@ -596,8 +596,8 @@ impl EraApp {
                     ));
                     let shared = self.shared.clone();
                     std::thread::spawn(move || {
-                        let picked =
-                            rfd::FileDialog::new().set_title("Choose a season folder").pick_folder();
+                        let dialog = rfd::FileDialog::new().set_title("Choose a season folder");
+                        let picked = crate::dialogs::pick_folder(dialog);
                         let _ = sender.send(picked);
                         shared.wake();
                     });
@@ -611,7 +611,8 @@ impl EraApp {
                     ));
                     let shared = self.shared.clone();
                     std::thread::spawn(move || {
-                        let picked = player::media_file_dialog("Choose a movie").pick_file();
+                        let dialog = player::media_file_dialog("Choose a movie");
+                        let picked = crate::dialogs::pick_file(dialog);
                         let _ = sender.send(picked);
                         shared.wake();
                     });
